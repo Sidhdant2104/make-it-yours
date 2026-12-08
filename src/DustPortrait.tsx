@@ -1,9 +1,9 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
-import { readPortraitPixels } from './portraitSegmentation';
+import { readPortraitPixels, type FaceMotionData } from './portraitSegmentation';
 
-type PortraitData = { pixels: ImageData; width: number; height: number; bodySource: ImageData; bodyWidth: number; bodyHeight: number; bodyPixels: ImageData; faceStats: RegionStats; bodyStats: RegionStats; cutoutUrl?: string; bodyOriginalUrl?: string; bodyContrastUrl?: string };
+type PortraitData = { pixels: ImageData; width: number; height: number; bodySource: ImageData; bodyWidth: number; bodyHeight: number; bodyPixels: ImageData; faceMotion?: FaceMotionData; faceStats: RegionStats; bodyStats: RegionStats; cutoutUrl?: string; bodyOriginalUrl?: string; bodyContrastUrl?: string };
 type PointLayer = 'face' | 'portrait' | 'ambient';
 type BuiltLayer = { geometry: THREE.BufferGeometry; sampleMapUrl?: string; pointCount: number };
 type RegionStats = { opaquePixels: number; maskCoverage: number; mean: number; p50: number; p90: number };
@@ -18,7 +18,7 @@ const vertexShader = `
  varying vec3 vColor; varying float vAlpha; varying float vSeed; varying float vFace; varying float vBody; varying float vOpacity; varying float vAssembleGlow; varying float vRipple; varying float vTrail; varying vec2 vTrailDirection;
  void main(){
    const float PI=3.14159265359;
-   float delay=mix(.015,.68,aOrder)+aVariation*.19;
+   float delay=mix(.012,.62,aOrder)+aVariation*.075;
    float phase=clamp((uProgress*(.96+aVariation*.08)-delay)/max(.12,1.0-delay),0.0,1.0);
    float eased=phase*phase*(3.0-2.0*phase);
    vec3 travel=aTarget-position;
@@ -26,8 +26,10 @@ const vertexShader = `
    float curve=sin(PI*phase)*(1.0-phase);
    p+=aArc*curve;
    float flow=sin(PI*phase)*(1.0-phase);
+   float swirlSign=step(.5,aSeed)*2.0-1.0;
+   p.xy+=vec2(-travel.y,travel.x)*flow*(.035+.055*aVariation)*swirlSign;
    float eddyAngle=uTime*.42+aSeed*6.28318;
-   vec2 eddy=vec2(cos(eddyAngle),sin(eddyAngle))*flow*2.6*(1.0-aAmbient);
+   vec2 eddy=vec2(cos(eddyAngle),sin(eddyAngle))*flow*3.2*(1.0-aAmbient);
    p.xy+=eddy;
    float overshoot=exp(-pow((phase-.855)/.078,2.0))*aOvershoot*(1.0-phase);
    p+=normalize(travel+vec3(.0001))*overshoot;
@@ -56,13 +58,17 @@ const vertexShader = `
    vec2 trailDirection=normalize(mix(aArc.xy,travel.xy,.65)+vec2(.001));
    gl_PointSize=clamp(aSize*sparkle*(1.0+trail*.48+field*.16+wave*.12)*uPixelRatio,.8,5.4);
    vColor=aColor; vSeed=aSeed; vFace=aFace; vBody=aBody; vOpacity=aOpacity;
-   vAssembleGlow=exp(-pow((uProgress-(.025+aOrder*.70))/.085,2.0))*uMotionEnabled;
+   float scanFront=smoothstep(aOrder-.13,aOrder+.08,uProgress);
+   vAssembleGlow=exp(-pow((uProgress-(.018+aOrder*.66))/.07,2.0))*uMotionEnabled;
    vRipple=wave;
    vTrail=trail;
    vTrailDirection=trailDirection;
-   float subjectAlpha=(.06+.94*eased)*(.88+.12*sin(uTime*1.1+aSeed*73.0));
+   float arrival=smoothstep(.06,.55,eased);
+   float scanTrail=exp(-pow((uProgress-(.018+aOrder*.66))/.105,2.0));
+   float travelTrail=vTrail*.16*scanTrail*(1.0-arrival)*step(.985,aSeed);
+   float subjectAlpha=max(.004+.996*arrival,travelTrail)*(.88+.12*sin(uTime*1.1+aSeed*73.0));
    float ambientAlpha=(.18+.07*sin(uTime*1.1+aSeed*73.0));
-   vAlpha=mix(subjectAlpha,ambientAlpha,aAmbient)*(.82+.18*sin(uTime*1.35+aSeed*73.0));
+   vAlpha=mix(subjectAlpha*scanFront,ambientAlpha,aAmbient)*(.82+.18*sin(uTime*1.35+aSeed*73.0));
  }
 `;
 const fragmentShader = `
@@ -285,8 +291,15 @@ function buildLayer(portrait: PortraitData, viewW: number, viewH: number, compac
     const ty = ambient ? (random(i * 7.19 + seed) - .5) * viewH : top - s.y / height * drawH;
     const tz = ambient ? (random(i * 9.11 + seed) - .5) * 2.5 : (random(i * 2.31 + seed) - .5) * (face ? .07 : .22);
     targets[k] = tx; targets[k + 1] = ty; targets[k + 2] = tz;
-    positions[k] = (random(i * 4.17 + seed) - .5) * viewW * 1.35;
-    positions[k + 1] = (random(i * 5.31 + seed) - .5) * viewH * 1.3;
+    if (ambient) {
+      positions[k] = (random(i * 4.17 + seed) - .5) * viewW * 1.35;
+      positions[k + 1] = (random(i * 5.31 + seed) - .5) * viewH * 1.3;
+    } else {
+      const startAngle = random(i * 4.17 + seed) * Math.PI * 2 + s.y / height * Math.PI * 1.4;
+      const startRadius = Math.sqrt(random(i * 5.31 + seed)) * drawH * (face ? .24 : .34);
+      positions[k] = tx + Math.cos(startAngle) * startRadius;
+      positions[k + 1] = ty + Math.sin(startAngle) * startRadius;
+    }
     positions[k + 2] = random(i * 6.73 + seed) * 2.5 - 1.25;
     const vertical = s.y / height, lateral = s.x / width;
     const shoulderZone = ambient ? 0 : smoothstep01(vertical, .40, .49) * (1 - smoothstep01(vertical, .59, .68));
@@ -307,10 +320,19 @@ function buildLayer(portrait: PortraitData, viewW: number, viewH: number, compac
     ambientFlags[i] = ambient ? 1 : 0;
     const nx = s.x / width, ny = s.y / height;
     const gaussian = (dx: number, dy: number, rx: number, ry: number) => Math.exp(-((dx/rx)**2 + (dy/ry)**2) * 1.7);
-    motionMasks[i*2] = face ? Math.max(gaussian(nx-.445, ny-.19, .018, .014), gaussian(nx-.555, ny-.19, .018, .014)) * faceBlendWeight(s.x,s.y,width,height) : 0;
-    const capHair = 1 - smoothstep01(ny,.08,.18);
-    const sideHair = smoothstep01(Math.abs(nx-.5),.19,.29) * (1 - smoothstep01(ny,.30,.43));
-    motionMasks[i*2+1] = face ? Math.max(capHair*.88,sideHair) * faceBlendWeight(s.x,s.y,width,height) : 0;
+    const faceBounds = portrait.faceMotion?.bounds;
+    const landmarks = portrait.faceMotion?.irises;
+    const irisMask = landmarks?.length
+      ? Math.max(...landmarks.map(iris => gaussian(nx-iris.x,ny-iris.y,iris.radius*1.7,iris.radius*1.7)))
+      : Math.max(gaussian(nx-.445, ny-.19, .018, .014), gaussian(nx-.555, ny-.19, .018, .014));
+    motionMasks[i*2] = face ? irisMask * faceBlendWeight(s.x,s.y,width,height) : 0;
+    const hairLeft = faceBounds?.left ?? .22, hairRight = faceBounds?.right ?? .78;
+    const hairTop = faceBounds?.top ?? .04, hairBottom = faceBounds?.bottom ?? .42;
+    const faceHeight = Math.max(.12,hairBottom-hairTop), faceWidth = Math.max(.12,hairRight-hairLeft);
+    const capHair = gaussian(nx-(hairLeft+hairRight)*.5,ny-(hairTop-faceHeight*.16),faceWidth*.48,faceHeight*.22);
+    const sideY = hairTop + faceHeight*.26;
+    const sideHair = Math.max(gaussian(nx-(hairLeft-faceWidth*.045),ny-sideY,faceWidth*.16,faceHeight*.34),gaussian(nx-(hairRight+faceWidth*.045),ny-sideY,faceWidth*.16,faceHeight*.34));
+    motionMasks[i*2+1] = face ? Math.max(capHair*.82,sideHair) * faceBlendWeight(s.x,s.y,width,height) : 0;
     const faceTone = Math.max(0, Math.min(1, (s.tone - .10) / .56));
     const bodyTone = Math.max(0, Math.min(1, (s.tone - .12) / .76));
     const bodyVisibility = .28 + Math.pow(bodyTone, 1.45) * .72;
@@ -409,10 +431,10 @@ export default function DustPortrait({ imageUrl, className = '', reduced = false
   useEffect(() => {
     let cancelled = false;
     const image = new Image(); image.crossOrigin = 'anonymous';
-    image.onload = () => { void readPortraitPixels(image, 1200, debugMode, 1600).then(({ pixels, canvas, bodyPixels: bodySource, bodyCanvas, cutoutUrl }) => {
+    image.onload = () => { void readPortraitPixels(image, 1200, debugMode, 1600).then(({ pixels, canvas, bodyPixels: bodySource, bodyCanvas, faceMotion, cutoutUrl }) => {
       const enhanced = enhanceBodyContrast(bodySource, bodyCanvas.width, bodyCanvas.height, debugBody);
       const faceStats = measureRegion(pixels, canvas.width, canvas.height, (x, y) => x >= canvas.width * .2 && x <= canvas.width * .8 && y >= canvas.height * .025 && y <= canvas.height * .44);
-      if (!cancelled) setPortrait({ pixels, width: canvas.width, height: canvas.height, bodySource, bodyWidth: bodyCanvas.width, bodyHeight: bodyCanvas.height, bodyPixels: enhanced.bodyPixels, faceStats, bodyStats: enhanced.stats, cutoutUrl, bodyOriginalUrl: enhanced.bodyOriginalUrl, bodyContrastUrl: enhanced.bodyContrastUrl });
+      if (!cancelled) setPortrait({ pixels, width: canvas.width, height: canvas.height, bodySource, bodyWidth: bodyCanvas.width, bodyHeight: bodyCanvas.height, bodyPixels: enhanced.bodyPixels, faceMotion, faceStats, bodyStats: enhanced.stats, cutoutUrl, bodyOriginalUrl: enhanced.bodyOriginalUrl, bodyContrastUrl: enhanced.bodyContrastUrl });
     }).catch(() => { if (!cancelled) { setProcessingError(true); onError?.(); } }); };
     image.onerror = () => { if (!cancelled) { setProcessingError(true); onError?.(); } };
     image.src = imageUrl; setPortrait(null); setProcessingError(false); startedAt.current = 0; completed.current = false;

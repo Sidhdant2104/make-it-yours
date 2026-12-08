@@ -1,8 +1,14 @@
-import { FilesetResolver, ImageSegmenter } from '@mediapipe/tasks-vision';
+import { FaceLandmarker, FilesetResolver, ImageSegmenter } from '@mediapipe/tasks-vision';
 
 const VISION_WASM = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.17/wasm';
 const SELFIE_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
 let segmenterPromise: Promise<ImageSegmenter> | undefined;
+let faceLandmarkerPromise: Promise<FaceLandmarker> | undefined;
+
+export type FaceMotionData = {
+  irises: Array<{ x: number; y: number; radius: number }>;
+  bounds: { left: number; right: number; top: number; bottom: number };
+};
 
 function getSegmenter() {
   if (!segmenterPromise) {
@@ -19,6 +25,57 @@ function getSegmenter() {
     });
   }
   return segmenterPromise;
+}
+
+async function getFaceLandmarker() {
+  if (!faceLandmarkerPromise) {
+    faceLandmarkerPromise = FilesetResolver.forVisionTasks(VISION_WASM).then(fileset =>
+      FaceLandmarker.createFromOptions(fileset, {
+        baseOptions: {
+          modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
+          delegate: 'CPU',
+        },
+        runningMode: 'IMAGE',
+        numFaces: 1,
+        outputFaceBlendshapes: false,
+        outputFacialTransformationMatrixes: false,
+      }),
+    ).catch(error => {
+      faceLandmarkerPromise = undefined;
+      throw error;
+    });
+  }
+  return faceLandmarkerPromise;
+}
+
+async function detectFaceMotion(source: HTMLCanvasElement): Promise<FaceMotionData | undefined> {
+  try {
+    let timeout: number | undefined;
+    const landmarker = await Promise.race([
+      getFaceLandmarker(),
+      new Promise<never>((_, reject) => { timeout = window.setTimeout(() => reject(new Error('Face landmark model timed out')), 2800); }),
+    ]).finally(() => { if (timeout !== undefined) window.clearTimeout(timeout); });
+    const landmarks = landmarker.detect(source).faceLandmarks[0];
+    if (!landmarks || landmarks.length < 478) return undefined;
+    const bounds = landmarks.reduce((box, point) => ({
+      left: Math.min(box.left, point.x), right: Math.max(box.right, point.x),
+      top: Math.min(box.top, point.y), bottom: Math.max(box.bottom, point.y),
+    }), { left: 1, right: 0, top: 1, bottom: 0 });
+    const irises = [468, 473].map((centerIndex, eyeIndex) => {
+      const center = landmarks[centerIndex];
+      const ringStart = eyeIndex === 0 ? 469 : 474;
+      let radius = 0;
+      for (let index = ringStart; index < ringStart + 4; index++) {
+        const point = landmarks[index];
+        radius = Math.max(radius, Math.hypot(point.x - center.x, point.y - center.y));
+      }
+      return { x: center.x, y: center.y, radius: Math.max(radius, .003) };
+    });
+    return { irises, bounds };
+  } catch {
+    // The portrait still renders if the optional landmark model cannot load.
+    return undefined;
+  }
 }
 
 function smoothstep(edge0: number, edge1: number, value: number) {
@@ -142,6 +199,7 @@ export async function readPortraitPixels(image: HTMLImageElement, maxDimension =
   if (!croppedContext) throw new Error('Could not crop the transparent portrait.');
   croppedContext.drawImage(canvas, left, top, cropped.width, cropped.height, 0, 0, cropped.width, cropped.height);
   const croppedPixels = croppedContext.getImageData(0, 0, cropped.width, cropped.height);
+  const faceMotion = await detectFaceMotion(cropped);
   // Keep the established face sampling canvas intact. The body layer also receives original RGB
   // at a higher resolution, with the segmentation alpha upscaled from the same cutout bounds.
   const bodyRatio = Math.min(1, bodyMaxDimension / Math.max(image.naturalWidth, image.naturalHeight));
@@ -169,5 +227,5 @@ export async function readPortraitPixels(image: HTMLImageElement, maxDimension =
   const maskPixels = maskContext.getImageData(0, 0, maskCanvas.width, maskCanvas.height).data;
   for (let i = 0; i < bodyPixels.data.length; i += 4) bodyPixels.data[i + 3] = Math.round(bodyPixels.data[i + 3] * maskPixels[i + 3] / 255);
   bodyContext.putImageData(bodyPixels, 0, 0);
-  return { canvas: cropped, pixels: croppedPixels, bodyCanvas, bodyPixels, cutoutUrl: includeDebug ? cropped.toDataURL('image/png') : undefined };
+  return { canvas: cropped, pixels: croppedPixels, bodyCanvas, bodyPixels, faceMotion, cutoutUrl: includeDebug ? cropped.toDataURL('image/png') : undefined };
 }
