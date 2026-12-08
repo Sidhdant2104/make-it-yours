@@ -15,40 +15,45 @@ const REVEAL_SECONDS = 11.15;
 const vertexShader = `
  uniform float uTime; uniform float uProgress; uniform float uPixelRatio; uniform float uBrightness; uniform float uSensitivity; uniform vec2 uPointer; uniform float uPointerActive; uniform float uPointerMode; uniform float uPointerRadius; uniform float uRippleAge; uniform float uRippleStrength; uniform float uMotionEnabled;
  attribute vec3 aTarget; attribute vec3 aColor; attribute vec3 aArc; attribute float aSeed; attribute float aSize; attribute float aFace; attribute float aBody; attribute float aOpacity; attribute float aOrder; attribute float aVariation; attribute float aOvershoot; attribute float aAmbient;
- varying vec3 vColor; varying float vAlpha; varying float vSeed; varying float vFace; varying float vBody; varying float vOpacity; varying float vAssembleGlow; varying float vRipple;
+ varying vec3 vColor; varying float vAlpha; varying float vSeed; varying float vFace; varying float vBody; varying float vOpacity; varying float vAssembleGlow; varying float vRipple; varying float vTrail; varying vec2 vTrailDirection;
  void main(){
    const float PI=3.14159265359;
-   float delay=mix(.035,.76,aOrder)+aVariation*.12;
+   float delay=mix(.015,.68,aOrder)+aVariation*.19;
    float phase=clamp((uProgress*(.96+aVariation*.08)-delay)/max(.12,1.0-delay),0.0,1.0);
    float eased=phase*phase*(3.0-2.0*phase);
    vec3 travel=aTarget-position;
    vec3 p=mix(position,aTarget,eased);
    float curve=sin(PI*phase)*(1.0-phase);
    p+=aArc*curve;
-   float overshoot=exp(-pow((phase-.855)/.078,2.0))*aOvershoot;
+   float flow=sin(PI*phase)*(1.0-phase);
+   float eddyAngle=uTime*.42+aSeed*6.28318;
+   vec2 eddy=vec2(cos(eddyAngle),sin(eddyAngle))*flow*2.6*(1.0-aAmbient);
+   p.xy+=eddy;
+   float overshoot=exp(-pow((phase-.855)/.078,2.0))*aOvershoot*(1.0-phase);
    p+=normalize(travel+vec3(.0001))*overshoot;
    float settled=smoothstep(.72,1.0,phase)*uMotionEnabled;
-   float faceStability=mix(1.0,.25,aFace);
-   float breath=sin(uTime*.38+aSeed*1.3)*.0022*settled;
-   p.xy*=1.0+breath;
-   p.x+=sin(uTime*.43+aSeed*31.0)*(.34*settled*faceStability);
-   p.y+=cos(uTime*.39+aSeed*27.0)*(.26*settled*faceStability);
-   p.z+=sin(uTime*.34+aSeed*42.0)*(.08*settled);
-   vec2 delta=p.xy-uPointer; float dist=max(length(delta),.001); vec2 direction=delta/dist;
-   float field=(1.0-smoothstep(uPointerRadius*.12,uPointerRadius,dist))*uPointerActive*uSensitivity*uMotionEnabled;
-   float repel=(1.0-uPointerMode)*9.5*field;
-   float attract=uPointerMode*dist*.045*field;
-   float swirl=sin(uTime*1.8+aSeed*4.0)*1.3*field;
+   p.xy+=vec2(sin(uTime*.34+aSeed*42.0),cos(uTime*.31+aSeed*37.0))*(.42*settled*aAmbient);
+   // Interaction is an additive, local offset from the immutable image target.
+   // It never changes target geometry or the portrait's global scale.
+   vec2 delta=aTarget.xy-uPointer; float dist=max(length(delta),.001); vec2 direction=delta/dist;
+   float field=(1.0-smoothstep(uPointerRadius*.18,uPointerRadius,dist))*uPointerActive*uSensitivity*uMotionEnabled;
+   float repel=(1.0-uPointerMode)*4.2*field;
+   float attract=uPointerMode*dist*.018*field;
+   float swirl=sin(uTime*1.8+aSeed*4.0)*.38*field;
    p.xy+=direction*(repel-attract)+vec2(-direction.y,direction.x)*swirl;
    float waveRadius=max(0.0,uRippleAge)*118.0;
-   float wave=exp(-pow((dist-waveRadius)/8.5,2.0))*exp(-max(0.0,uRippleAge)*1.65)*uRippleStrength*uMotionEnabled;
-   p.xy+=direction*wave*2.8;
+   float wave=exp(-pow((dist-waveRadius)/6.5,2.0))*exp(-max(0.0,uRippleAge)*1.9)*uRippleStrength*uMotionEnabled;
+   p.xy+=direction*wave*.85;
    vec4 mv=modelViewMatrix*vec4(p,1.0); gl_Position=projectionMatrix*mv;
    float sparkle=.82+.18*sin(uTime*2.1+aSeed*91.0);
-   gl_PointSize=clamp(aSize*sparkle*(1.0+field*.36+wave*.2)*uPixelRatio,.8,5.4);
+   float trail=smoothstep(.08,.48,flow)*(.22+.78*(1.0-phase))*(1.0-aAmbient);
+   vec2 trailDirection=normalize(mix(aArc.xy,travel.xy,.65)+vec2(.001));
+   gl_PointSize=clamp(aSize*sparkle*(1.0+trail*.48+field*.16+wave*.12)*uPixelRatio,.8,5.4);
    vColor=aColor; vSeed=aSeed; vFace=aFace; vBody=aBody; vOpacity=aOpacity;
-   vAssembleGlow=exp(-pow((uProgress-(.035+aOrder*.76))/.065,2.0))*uMotionEnabled;
+   vAssembleGlow=exp(-pow((uProgress-(.025+aOrder*.70))/.085,2.0))*uMotionEnabled;
    vRipple=wave;
+   vTrail=trail;
+   vTrailDirection=trailDirection;
    float subjectAlpha=(.06+.94*eased)*(.88+.12*sin(uTime*1.1+aSeed*73.0));
    float ambientAlpha=(.18+.07*sin(uTime*1.1+aSeed*73.0));
    vAlpha=mix(subjectAlpha,ambientAlpha,aAmbient)*(.82+.18*sin(uTime*1.35+aSeed*73.0));
@@ -56,9 +61,13 @@ const vertexShader = `
 `;
 const fragmentShader = `
  uniform float uBrightness;
- varying vec3 vColor; varying float vAlpha; varying float vSeed; varying float vFace; varying float vBody; varying float vOpacity; varying float vAssembleGlow; varying float vRipple;
+ varying vec3 vColor; varying float vAlpha; varying float vSeed; varying float vFace; varying float vBody; varying float vOpacity; varying float vAssembleGlow; varying float vRipple; varying float vTrail; varying vec2 vTrailDirection;
  void main(){
-   vec2 q=gl_PointCoord-vec2(.5); float r=length(q);
+   vec2 q=gl_PointCoord-vec2(.5);
+   vec2 trailAxis=normalize(vTrailDirection+vec2(.0001));
+   vec2 trailNormal=vec2(-trailAxis.y,trailAxis.x);
+   q=vec2(dot(q,trailAxis)/(1.0+vTrail*1.7),dot(q,trailNormal));
+   float r=length(q);
    float core=exp(-r*r*36.0); float halo=exp(-r*r*13.0);
    float dust=core*.9+halo*.18;
    float alpha=dust*vAlpha*vOpacity*(.92+.08*sin(vSeed*900.0));
@@ -273,9 +282,12 @@ function buildLayer(portrait: PortraitData, viewW: number, viewH: number, compac
     positions[k] = (random(i * 4.17 + seed) - .5) * viewW * 1.35;
     positions[k + 1] = (random(i * 5.31 + seed) - .5) * viewH * 1.3;
     positions[k + 2] = random(i * 6.73 + seed) * 2.5 - 1.25;
-    const shoulderZone = ambient ? 0 : smoothstep01(s.y / height, .40, .49) * (1 - smoothstep01(s.y / height, .59, .68));
-    const shoulderSweep = shoulderZone * ((s.x / width - .5) * .13 + .065);
-    orders[i] = ambient ? random(i * 13.9 + seed) : Math.max(0, Math.min(1, s.y / height + shoulderSweep));
+    const vertical = s.y / height, lateral = s.x / width;
+    const shoulderZone = ambient ? 0 : smoothstep01(vertical, .40, .49) * (1 - smoothstep01(vertical, .59, .68));
+    const shoulderSweep = shoulderZone * ((lateral - .5) * .13 + .065);
+    const formationWave = Math.sin(vertical * Math.PI * 4 + lateral * Math.PI * 1.7) * .075;
+    const layerJitter = (random(i * 33.7 + seed) - .5) * .055;
+    orders[i] = ambient ? random(i * 13.9 + seed) : Math.max(0, Math.min(1, vertical * .72 + formationWave + layerJitter + shoulderSweep));
     variations[i] = random(i * 17.3 + seed);
     overshoots[i] = .6 + random(i * 21.1 + seed) * 3.5;
     arcs[k] = (random(i * 25.9 + seed) - .5) * (ambient ? 4 : 42);
@@ -346,7 +358,7 @@ function PortraitLayer({ portrait, layer, compact, pointer, startedAt, settings,
     u.uPointer.value.set(pointer.current.x, pointer.current.y);
     u.uPointerActive.value += ((pointer.current.active && !motionReduced ? 1 : 0) - u.uPointerActive.value) * Math.min(1,dt*7);
     u.uPointerMode.value += (pointer.current.mode - u.uPointerMode.value) * Math.min(1,dt*8);
-    u.uPointerRadius.value = size.width < 600 ? 88 : 138;
+    u.uPointerRadius.value = size.width < 600 ? 54 : 72;
     u.uRippleAge.value = pointer.current.rippleAt ? Math.max(0,performance.now()/1000-pointer.current.rippleAt) : 20;
     u.uRippleStrength.value = motionReduced ? 0 : pointer.current.rippleStrength;
     u.uMotionEnabled.value = motionReduced ? 0 : 1;
@@ -360,16 +372,6 @@ function PortraitLayer({ portrait, layer, compact, pointer, startedAt, settings,
 function DustScene({ portrait, compact, pointer, startedAt, settings, reduced = false, bodyOnly = false, debugSampleMap = false, onSampleMap }: { portrait: PortraitData; compact: boolean; pointer: React.MutableRefObject<PointerState>; startedAt: React.MutableRefObject<number>; settings:PortraitSettings; reduced?: boolean; bodyOnly?: boolean; debugSampleMap?: boolean; onSampleMap?: (url: string, count: number) => void }) {
   const { size, set } = useThree();
   useEffect(() => { const camera = new THREE.OrthographicCamera(-size.width / 2, size.width / 2, size.height / 2, -size.height / 2, .1, 30); camera.position.set(0, 0, 8); camera.updateProjectionMatrix(); set({ camera }); }, [size.width, size.height, set]);
-  useFrame((state, delta) => {
-    const camera = state.camera;
-    const motionReduced = reduced || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const tx = motionReduced ? 0 : pointer.current.x * .018;
-    const ty = motionReduced ? 0 : pointer.current.y * .018;
-    const blend = 1 - Math.exp(-Math.min(delta,.05) * .7);
-    camera.position.x += (tx-camera.position.x)*blend;
-    camera.position.y += (ty-camera.position.y)*blend;
-    camera.lookAt(0,0,0);
-  });
   return <>
     {!bodyOnly && <PortraitLayer portrait={portrait} layer="ambient" compact={compact} pointer={pointer} startedAt={startedAt} settings={settings} reduced={reduced}/>}
     <PortraitLayer portrait={portrait} layer="portrait" compact={compact} pointer={pointer} startedAt={startedAt} settings={settings} reduced={reduced} debugSampleMap={debugSampleMap} onSampleMap={onSampleMap}/>
