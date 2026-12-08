@@ -18,7 +18,7 @@ With no Supabase environment variables, gifts are stored in this browser's `loca
 3. Copy `.env.example` to `.env.local` and set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY`.
 4. Restart Vite. New gifts and photos will be saved to Supabase and public `/e/:slug` links will load on other devices.
 
-The app uses anonymous Supabase Auth sessions for creator ownership. Public links can read only public experiences; the dashboard filters records to the current creator session. Photo uploads are limited to 5 MB and the bucket policies restrict uploads to the creator's folder.
+The app uses anonymous Supabase Auth sessions for creator ownership. Creator rows can only be read by their owner; recipient links use opaque, cryptographically random tokens resolved through a single-row database function. Photo uploads are limited to 5 MB and uploads are restricted to the creator's folder. Photo files are delivered from a public bucket, so anyone who obtains a photo URL can fetch that image. Before opening anonymous creation to the public, configure CAPTCHA under Supabase Auth → Protection; otherwise automated visitors can create sessions and consume storage or database quota.
 
 ## Routes
 
@@ -28,4 +28,4 @@ The app uses anonymous Supabase Auth sessions for creator ownership. Public link
 - `/e/:slug` public recipient experience
 - `/dashboard` experiences created in this browser or Supabase session
 
-`supabase/schema.sql` contains the experiences table, row-level security policies, and public image bucket setup. Social metadata is updated client-side for the recipient experience; production social crawlers that do not execute JavaScript will see the static metadata in `index.html`.
+`supabase/schema.sql` contains the experiences table, owner-only row-level policies, token-based lookup function, and image bucket setup. If the project was initialized with an earlier schema, run `supabase/security-hardening.sql` to rotate old gift links and remove broad public listing access. Social metadata is updated client-side for the recipient experience; production social crawlers that do not execute JavaScript will see the static metadata in `index.html`.
