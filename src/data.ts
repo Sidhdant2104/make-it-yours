@@ -12,10 +12,41 @@ export const getGift=(slug:string)=>readGifts().find(x=>x.slug===slug);
 // Share URLs are bearer tokens. Keep them independent from recipient names and
 // generate them with the browser's cryptographically secure random source.
 export const slugify=(_name:string)=>crypto.randomUUID();
-async function ownerId(){if(!supabase)throw new Error('Supabase is not configured.');let {data:{session}}=await supabase.auth.getSession();if(!session){const result=await supabase.auth.signInAnonymously();if(result.error)throw result.error;session=result.data.session;}if(!session)throw new Error('Could not start a private creator session. Enable anonymous sign-ins in Supabase Auth.');return session.user.id;}
-export async function createGift(gift:Gift){if(!supabase)return saveGift(gift);const creator=await ownerId();let photoUrl:string|undefined;
- if(gift.photo){const blob=await (await fetch(gift.photo)).blob();const ext=blob.type==='image/png'?'png':blob.type==='image/webp'?'webp':'jpg';const path=`${creator}/${gift.slug}.${ext}`;const {error:uploadError}=await supabase.storage.from('experience-photos').upload(path,blob,{upsert:true,contentType:blob.type});if(uploadError)throw uploadError;photoUrl=supabase.storage.from('experience-photos').getPublicUrl(path).data.publicUrl;}
- const {error}=await supabase.from('experiences').insert({slug:gift.slug,creator_id:creator,recipient_name:gift.recipient,message:gift.message,template_id:'dust-portrait',theme:{accent:gift.theme,note:gift.note,closing:gift.closing},uploaded_image_url:photoUrl,animation_config:{style:'living-dust-reassembly',...(gift.motion||defaultMotion)},is_public:true});if(error)throw error;return gift;}
+async function ownerContext(){
+ if(!supabase)throw new Error('Supabase is not configured.');
+ let {data:{session},error}=await supabase.auth.getSession();
+ if(error)throw error;
+ if(!session){const result=await supabase.auth.signInAnonymously();if(result.error)throw result.error;session=result.data.session;}
+ if(!session)throw new Error('Could not start a private creator session. Enable anonymous sign-ins in Supabase Auth.');
+ const {data:{user},error:userError}=await supabase.auth.getUser();
+ if(userError)throw userError;
+ const activeUser=user||session.user;
+ return{id:activeUser.id,isAnonymous:Boolean((activeUser as typeof activeUser & {is_anonymous?:boolean}).is_anonymous)};
+}
+function reportSupabaseFailure(table:string,operation:string,userId:string,error:unknown):never{
+ const detail=error as {code?:string;statusCode?:string;message?:string;details?:string;hint?:string};
+ console.error('[Supabase] write failed',{table,operation,userId,code:detail?.code||detail?.statusCode,message:detail?.message||String(error),details:detail?.details,hint:detail?.hint});
+ throw new Error(`${operation} on ${table} failed: ${detail?.message||String(error)}`);
+}
+export async function createGift(gift:Gift){
+ if(!supabase)return saveGift(gift);
+ const creator=await ownerContext();
+ let photoUrl:string|undefined;
+ if(gift.photo){
+  const blob=await (await fetch(gift.photo)).blob();
+  const ext=blob.type==='image/png'?'png':blob.type==='image/webp'?'webp':'jpg';
+  const path=`${creator.id}/${gift.slug}.${ext}`;
+  console.info('[Supabase] write attempt',{table:'storage.objects',operation:'UPSERT',userId:creator.id,isAnonymous:creator.isAnonymous,bucket:'experience-photos'});
+  const {error:uploadError}=await supabase.storage.from('experience-photos').upload(path,blob,{upsert:true,contentType:blob.type});
+  if(uploadError)reportSupabaseFailure('storage.objects','UPSERT',creator.id,uploadError);
+  photoUrl=supabase.storage.from('experience-photos').getPublicUrl(path).data.publicUrl;
+ }
+ const payload={slug:gift.slug,creator_id:creator.id,recipient_name:gift.recipient,message:gift.message,template_id:'dust-portrait',theme:{accent:gift.theme,note:gift.note,closing:gift.closing},uploaded_image_url:photoUrl,animation_config:{style:'living-dust-reassembly',...(gift.motion||defaultMotion)},is_public:true};
+ console.info('[Supabase] write attempt',{table:'public.experiences',operation:'INSERT',userId:creator.id,isAnonymous:creator.isAnonymous,hasSlug:Boolean(payload.slug),creatorMatchesSession:payload.creator_id===creator.id,hasPhoto: Boolean(photoUrl)});
+ const {error}=await supabase.from('experiences').insert(payload);
+ if(error)reportSupabaseFailure('public.experiences','INSERT',creator.id,error);
+ return gift;
+}
 function fromRow(r:any):Gift{const a=r.animation_config||{};return{id:r.id,slug:r.slug,recipient:r.recipient_name,message:r.message||'',closing:r.theme?.closing||undefined,note:r.theme?.note||'Out of all the lights in the world…',theme:r.theme?.accent||'#f6c453',motion:{intensity:a.intensity||1,size:a.size||1,speed:a.speed||1,brightness:a.brightness||1,sensitivity:a.sensitivity||1},photo:r.uploaded_image_url,createdAt:r.created_at};}
 export async function findGift(slug:string){if(!supabase)return getGift(slug);const {data,error}=await supabase.rpc('get_public_experience',{p_slug:slug});if(error)throw error;const row=Array.isArray(data)?data[0]:data;return row?fromRow(row):undefined;}
-export async function listGifts(){if(!supabase)return readGifts();const creator=await ownerId();const {data,error}=await supabase.from('experiences').select('*').eq('creator_id',creator).order('created_at',{ascending:false});if(error)throw error;return(data||[]).map(fromRow);}
+export async function listGifts(){if(!supabase)return readGifts();const creator=await ownerContext();const {data,error}=await supabase.from('experiences').select('*').eq('creator_id',creator.id).order('created_at',{ascending:false});if(error)throw error;return(data||[]).map(fromRow);}

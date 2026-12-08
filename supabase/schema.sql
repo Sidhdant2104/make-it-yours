@@ -78,6 +78,9 @@ on conflict (id) do update set public=true,file_size_limit=5242880,allowed_mime_
 -- list object names. Uploads and replacements stay scoped to the creator folder.
 drop policy if exists "Public can view experience photos" on storage.objects;
 do $$ begin
+  if not exists (select 1 from pg_policies where schemaname='storage' and tablename='objects' and policyname='Authenticated users can view their experience photos') then
+    create policy "Authenticated users can view their experience photos" on storage.objects for select to authenticated using (bucket_id = 'experience-photos' and auth.uid()::text = (storage.foldername(name))[1]);
+  end if;
   if not exists (select 1 from pg_policies where schemaname='storage' and tablename='objects' and policyname='Authenticated users can upload experience photos') then
     create policy "Authenticated users can upload experience photos" on storage.objects for insert to authenticated with check (bucket_id = 'experience-photos' and auth.uid()::text = (storage.foldername(name))[1]);
   end if;
