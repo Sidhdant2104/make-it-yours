@@ -13,8 +13,8 @@ const ASSEMBLY_SECONDS = 10.2;
 const REVEAL_SECONDS = 11.15;
 
 const vertexShader = `
- uniform float uTime; uniform float uProgress; uniform float uPixelRatio; uniform float uBrightness; uniform float uSensitivity; uniform vec2 uPointer; uniform float uPointerActive; uniform float uPointerMode; uniform float uPointerRadius; uniform float uRippleAge; uniform float uRippleStrength; uniform float uMotionEnabled;
- attribute vec3 aTarget; attribute vec3 aColor; attribute vec3 aArc; attribute float aSeed; attribute float aSize; attribute float aFace; attribute float aBody; attribute float aOpacity; attribute float aOrder; attribute float aVariation; attribute float aOvershoot; attribute float aAmbient;
+ uniform float uTime; uniform float uProgress; uniform float uPixelRatio; uniform float uBrightness; uniform float uSensitivity; uniform vec2 uPointer; uniform vec2 uViewport; uniform float uPointerActive; uniform float uPointerMode; uniform float uPointerRadius; uniform float uRippleAge; uniform float uRippleStrength; uniform float uMotionEnabled;
+ attribute vec3 aTarget; attribute vec3 aColor; attribute vec3 aArc; attribute float aSeed; attribute float aSize; attribute float aFace; attribute float aBody; attribute float aOpacity; attribute float aOrder; attribute float aVariation; attribute float aOvershoot; attribute float aAmbient; attribute vec2 aMotionMask;
  varying vec3 vColor; varying float vAlpha; varying float vSeed; varying float vFace; varying float vBody; varying float vOpacity; varying float vAssembleGlow; varying float vRipple; varying float vTrail; varying vec2 vTrailDirection;
  void main(){
    const float PI=3.14159265359;
@@ -33,10 +33,16 @@ const vertexShader = `
    p+=normalize(travel+vec3(.0001))*overshoot;
    float settled=smoothstep(.72,1.0,phase)*uMotionEnabled;
    p.xy+=vec2(sin(uTime*.34+aSeed*42.0),cos(uTime*.31+aSeed*37.0))*(.42*settled*aAmbient);
+   // Source-normalized eye and hair masks provide subtle, independent motion.
+   vec2 gaze=vec2(clamp(uPointer.x/max(1.0,uViewport.x*.5),-1.0,1.0),clamp(uPointer.y/max(1.0,uViewport.y*.5),-1.0,1.0));
+   p.xy+=gaze*vec2(2.2,1.25)*aMotionMask.x*uPointerActive*settled;
+   float hairWave=sin(uTime*.38+aTarget.y*.035+aSeed*2.4)*.58*aMotionMask.y*settled;
+   p.x+=hairWave;
+   p.y+=cos(uTime*.29+aTarget.x*.018+aSeed*1.7)*.24*aMotionMask.y*settled;
    // Interaction is an additive, local offset from the immutable image target.
    // It never changes target geometry or the portrait's global scale.
    vec2 delta=aTarget.xy-uPointer; float dist=max(length(delta),.001); vec2 direction=delta/dist;
-   float field=(1.0-smoothstep(uPointerRadius*.18,uPointerRadius,dist))*uPointerActive*uSensitivity*uMotionEnabled;
+   float field=(1.0-smoothstep(uPointerRadius*.18,uPointerRadius,dist))*uPointerActive*uSensitivity*uMotionEnabled*(1.0-aMotionMask.x*.88);
    float repel=(1.0-uPointerMode)*4.2*field;
    float attract=uPointerMode*dist*.018*field;
    float swirl=sin(uTime*1.8+aSeed*4.0)*.38*field;
@@ -271,7 +277,7 @@ function buildLayer(portrait: PortraitData, viewW: number, viewH: number, compac
     }
   }
   const positions = new Float32Array(samples.length * 3), targets = new Float32Array(samples.length * 3), colors = new Float32Array(samples.length * 3), arcs = new Float32Array(samples.length * 3);
-  const seeds = new Float32Array(samples.length), sizes = new Float32Array(samples.length), faces = new Float32Array(samples.length), bodies = new Float32Array(samples.length), opacities = new Float32Array(samples.length), orders = new Float32Array(samples.length), variations = new Float32Array(samples.length), overshoots = new Float32Array(samples.length), ambientFlags = new Float32Array(samples.length);
+  const seeds = new Float32Array(samples.length), sizes = new Float32Array(samples.length), faces = new Float32Array(samples.length), bodies = new Float32Array(samples.length), opacities = new Float32Array(samples.length), orders = new Float32Array(samples.length), variations = new Float32Array(samples.length), overshoots = new Float32Array(samples.length), ambientFlags = new Float32Array(samples.length), motionMasks = new Float32Array(samples.length * 2);
   const left = -drawW / 2, top = drawH / 2;
   for (let i = 0; i < samples.length; i++) {
     const s = samples[i], k = i * 3;
@@ -299,6 +305,12 @@ function buildLayer(portrait: PortraitData, viewW: number, viewH: number, compac
     faces[i] = face ? 1 : 0;
     bodies[i] = layer === 'portrait' ? 1 : 0;
     ambientFlags[i] = ambient ? 1 : 0;
+    const nx = s.x / width, ny = s.y / height;
+    const gaussian = (dx: number, dy: number, rx: number, ry: number) => Math.exp(-((dx/rx)**2 + (dy/ry)**2) * 1.7);
+    motionMasks[i*2] = face ? Math.max(gaussian(nx-.445, ny-.19, .018, .014), gaussian(nx-.555, ny-.19, .018, .014)) * faceBlendWeight(s.x,s.y,width,height) : 0;
+    const capHair = 1 - smoothstep01(ny,.08,.18);
+    const sideHair = smoothstep01(Math.abs(nx-.5),.19,.29) * (1 - smoothstep01(ny,.30,.43));
+    motionMasks[i*2+1] = face ? Math.max(capHair*.88,sideHair) * faceBlendWeight(s.x,s.y,width,height) : 0;
     const faceTone = Math.max(0, Math.min(1, (s.tone - .10) / .56));
     const bodyTone = Math.max(0, Math.min(1, (s.tone - .12) / .76));
     const bodyVisibility = .28 + Math.pow(bodyTone, 1.45) * .72;
@@ -318,6 +330,7 @@ function buildLayer(portrait: PortraitData, viewW: number, viewH: number, compac
   geometry.setAttribute('aVariation', new THREE.BufferAttribute(variations, 1));
   geometry.setAttribute('aOvershoot', new THREE.BufferAttribute(overshoots, 1));
   geometry.setAttribute('aAmbient', new THREE.BufferAttribute(ambientFlags, 1));
+  geometry.setAttribute('aMotionMask', new THREE.BufferAttribute(motionMasks, 2));
   let sampleMapUrl: string | undefined;
   if (includeSampleMap && layer === 'portrait') {
     const map = document.createElement('canvas'); map.width = width; map.height = height;
@@ -356,6 +369,7 @@ function PortraitLayer({ portrait, layer, compact, pointer, startedAt, settings,
     u.uBrightness.value=settings.brightness;
     u.uSensitivity.value=settings.sensitivity;
     u.uPointer.value.set(pointer.current.x, pointer.current.y);
+    u.uViewport.value.set(size.width,size.height);
     u.uPointerActive.value += ((pointer.current.active && !motionReduced ? 1 : 0) - u.uPointerActive.value) * Math.min(1,dt*7);
     u.uPointerMode.value += (pointer.current.mode - u.uPointerMode.value) * Math.min(1,dt*8);
     u.uPointerRadius.value = size.width < 600 ? 54 : 72;
@@ -363,7 +377,7 @@ function PortraitLayer({ portrait, layer, compact, pointer, startedAt, settings,
     u.uRippleStrength.value = motionReduced ? 0 : pointer.current.rippleStrength;
     u.uMotionEnabled.value = motionReduced ? 0 : 1;
   });
-  const uniforms = useMemo(() => ({ uTime: { value: 0 }, uProgress: { value: 0 }, uPixelRatio: { value: 1 }, uBrightness:{value:1}, uSensitivity:{value:1}, uPointer: { value: new THREE.Vector2() }, uPointerActive: { value: 0 }, uPointerMode:{value:0}, uPointerRadius:{value:138}, uRippleAge:{value:20}, uRippleStrength:{value:0}, uMotionEnabled:{value:1} }), []);
+  const uniforms = useMemo(() => ({ uTime: { value: 0 }, uProgress: { value: 0 }, uPixelRatio: { value: 1 }, uBrightness:{value:1}, uSensitivity:{value:1}, uPointer: { value: new THREE.Vector2() }, uViewport:{value:new THREE.Vector2(1,1)}, uPointerActive: { value: 0 }, uPointerMode:{value:0}, uPointerRadius:{value:72}, uRippleAge:{value:20}, uRippleStrength:{value:0}, uMotionEnabled:{value:1} }), []);
   return <points geometry={geometry} frustumCulled={false} renderOrder={layer === 'face' ? 2 : layer === 'portrait' ? 1 : 0}>
     <shaderMaterial ref={material} vertexShader={vertexShader} fragmentShader={fragmentShader} uniforms={uniforms} transparent depthWrite={false} toneMapped={false} blending={THREE.AdditiveBlending} />
   </points>;
