@@ -9,34 +9,54 @@ type BuiltLayer = { geometry: THREE.BufferGeometry; sampleMapUrl?: string; point
 type RegionStats = { opaquePixels: number; maskCoverage: number; mean: number; p50: number; p90: number };
 export type PortraitSettings = { intensity:number; size:number; speed:number; brightness:number; sensitivity:number };
 const defaultSettings:PortraitSettings={intensity:1,size:1,speed:1,brightness:1,sensitivity:1};
-const ASSEMBLY_SECONDS = 7.8;
-const REVEAL_SECONDS = 8.8;
+const ASSEMBLY_SECONDS = 10.2;
+const REVEAL_SECONDS = 11.15;
 
 const vertexShader = `
- uniform float uTime; uniform float uProgress; uniform float uPixelRatio; uniform float uBrightness; uniform float uSensitivity; uniform vec2 uPointer; uniform float uPointerActive;
-   attribute vec3 aTarget; attribute vec3 aColor; attribute float aSeed; attribute float aSize; attribute float aFace; attribute float aBody; attribute float aOpacity;
- varying vec3 vColor; varying float vAlpha; varying float vSeed; varying float vFace; varying float vBody; varying float vOpacity;
+ uniform float uTime; uniform float uProgress; uniform float uPixelRatio; uniform float uBrightness; uniform float uSensitivity; uniform vec2 uPointer; uniform float uPointerActive; uniform float uPointerMode; uniform float uPointerRadius; uniform float uRippleAge; uniform float uRippleStrength; uniform float uMotionEnabled;
+ attribute vec3 aTarget; attribute vec3 aColor; attribute vec3 aArc; attribute float aSeed; attribute float aSize; attribute float aFace; attribute float aBody; attribute float aOpacity; attribute float aOrder; attribute float aVariation; attribute float aOvershoot; attribute float aAmbient;
+ varying vec3 vColor; varying float vAlpha; varying float vSeed; varying float vFace; varying float vBody; varying float vOpacity; varying float vAssembleGlow; varying float vRipple;
  void main(){
-   float delay=aSeed*.27; float t=clamp((uProgress-delay)/(1.0-delay),0.0,1.0); t=t*t*(3.0-2.0*t);
-   vec3 p=mix(position,aTarget,t);
-   float settled=smoothstep(.65,1.0,uProgress);
-   float faceStability=mix(1.0,.22,aFace);
-   p.x += sin(uTime*.55+aSeed*31.0)*(.65*settled*faceStability);
-   p.y += cos(uTime*.48+aSeed*27.0)*(.45*settled*faceStability);
-   p.z += sin(uTime*.42+aSeed*42.0)*(.07*settled);
-   vec2 delta=p.xy-uPointer; float dist=length(delta); float influence=exp(-dist*.045)*uPointerActive;
-   float ripple=sin(dist*.18-uTime*3.0)*influence*(1.25*faceStability*uSensitivity);
-   p.xy += normalize(delta+vec2(.0001))*ripple;
+   const float PI=3.14159265359;
+   float delay=mix(.035,.76,aOrder)+aVariation*.12;
+   float phase=clamp((uProgress*(.96+aVariation*.08)-delay)/max(.12,1.0-delay),0.0,1.0);
+   float eased=phase*phase*(3.0-2.0*phase);
+   vec3 travel=aTarget-position;
+   vec3 p=mix(position,aTarget,eased);
+   float curve=sin(PI*phase)*(1.0-phase);
+   p+=aArc*curve;
+   float overshoot=exp(-pow((phase-.855)/.078,2.0))*aOvershoot;
+   p+=normalize(travel+vec3(.0001))*overshoot;
+   float settled=smoothstep(.72,1.0,phase)*uMotionEnabled;
+   float faceStability=mix(1.0,.25,aFace);
+   float breath=sin(uTime*.38+aSeed*1.3)*.0022*settled;
+   p.xy*=1.0+breath;
+   p.x+=sin(uTime*.43+aSeed*31.0)*(.34*settled*faceStability);
+   p.y+=cos(uTime*.39+aSeed*27.0)*(.26*settled*faceStability);
+   p.z+=sin(uTime*.34+aSeed*42.0)*(.08*settled);
+   vec2 delta=p.xy-uPointer; float dist=max(length(delta),.001); vec2 direction=delta/dist;
+   float field=(1.0-smoothstep(uPointerRadius*.12,uPointerRadius,dist))*uPointerActive*uSensitivity*uMotionEnabled;
+   float repel=(1.0-uPointerMode)*9.5*field;
+   float attract=uPointerMode*dist*.045*field;
+   float swirl=sin(uTime*1.8+aSeed*4.0)*1.3*field;
+   p.xy+=direction*(repel-attract)+vec2(-direction.y,direction.x)*swirl;
+   float waveRadius=max(0.0,uRippleAge)*118.0;
+   float wave=exp(-pow((dist-waveRadius)/8.5,2.0))*exp(-max(0.0,uRippleAge)*1.65)*uRippleStrength*uMotionEnabled;
+   p.xy+=direction*wave*2.8;
    vec4 mv=modelViewMatrix*vec4(p,1.0); gl_Position=projectionMatrix*mv;
-   float sparkle=.88+.12*sin(uTime*2.3+aSeed*91.0);
-   gl_PointSize=clamp(aSize*sparkle*(1.0+influence*.18)*uPixelRatio,.85,5.8);
+   float sparkle=.82+.18*sin(uTime*2.1+aSeed*91.0);
+   gl_PointSize=clamp(aSize*sparkle*(1.0+field*.36+wave*.2)*uPixelRatio,.8,5.4);
    vColor=aColor; vSeed=aSeed; vFace=aFace; vBody=aBody; vOpacity=aOpacity;
-   vAlpha=(.10+.90*t)*(.80+.20*sin(uTime*1.4+aSeed*73.0));
+   vAssembleGlow=exp(-pow((uProgress-(.035+aOrder*.76))/.065,2.0))*uMotionEnabled;
+   vRipple=wave;
+   float subjectAlpha=(.06+.94*eased)*(.88+.12*sin(uTime*1.1+aSeed*73.0));
+   float ambientAlpha=(.18+.07*sin(uTime*1.1+aSeed*73.0));
+   vAlpha=mix(subjectAlpha,ambientAlpha,aAmbient)*(.82+.18*sin(uTime*1.35+aSeed*73.0));
  }
 `;
 const fragmentShader = `
  uniform float uBrightness;
- varying vec3 vColor; varying float vAlpha; varying float vSeed; varying float vFace; varying float vBody; varying float vOpacity;
+ varying vec3 vColor; varying float vAlpha; varying float vSeed; varying float vFace; varying float vBody; varying float vOpacity; varying float vAssembleGlow; varying float vRipple;
  void main(){
    vec2 q=gl_PointCoord-vec2(.5); float r=length(q);
    float core=exp(-r*r*36.0); float halo=exp(-r*r*13.0);
@@ -51,6 +71,7 @@ const fragmentShader = `
    // all mid/high source tones to white as the previous linear gain did.
    vec3 bodyColor=vec3(1.0)-exp(-vColor*2.4)+core*.035;
    vec3 particleColor=mix(faceColor,bodyColor,vBody)*uBrightness;
+   particleColor+=vec3(1.0,.71,.34)*(vAssembleGlow*.13+vRipple*.10);
    gl_FragColor=vec4(particleColor,min(1.0,alpha*1.8));
    #include <tonemapping_fragment>
    #include <colorspace_fragment>
@@ -240,8 +261,8 @@ function buildLayer(portrait: PortraitData, viewW: number, viewH: number, compac
       samples.length = maxPoints;
     }
   }
-  const positions = new Float32Array(samples.length * 3), targets = new Float32Array(samples.length * 3), colors = new Float32Array(samples.length * 3);
-  const seeds = new Float32Array(samples.length), sizes = new Float32Array(samples.length), faces = new Float32Array(samples.length), bodies = new Float32Array(samples.length), opacities = new Float32Array(samples.length);
+  const positions = new Float32Array(samples.length * 3), targets = new Float32Array(samples.length * 3), colors = new Float32Array(samples.length * 3), arcs = new Float32Array(samples.length * 3);
+  const seeds = new Float32Array(samples.length), sizes = new Float32Array(samples.length), faces = new Float32Array(samples.length), bodies = new Float32Array(samples.length), opacities = new Float32Array(samples.length), orders = new Float32Array(samples.length), variations = new Float32Array(samples.length), overshoots = new Float32Array(samples.length), ambientFlags = new Float32Array(samples.length);
   const left = -drawW / 2, top = drawH / 2;
   for (let i = 0; i < samples.length; i++) {
     const s = samples[i], k = i * 3;
@@ -252,11 +273,20 @@ function buildLayer(portrait: PortraitData, viewW: number, viewH: number, compac
     positions[k] = (random(i * 4.17 + seed) - .5) * viewW * 1.35;
     positions[k + 1] = (random(i * 5.31 + seed) - .5) * viewH * 1.3;
     positions[k + 2] = random(i * 6.73 + seed) * 2.5 - 1.25;
+    const shoulderZone = ambient ? 0 : smoothstep01(s.y / height, .40, .49) * (1 - smoothstep01(s.y / height, .59, .68));
+    const shoulderSweep = shoulderZone * ((s.x / width - .5) * .13 + .065);
+    orders[i] = ambient ? random(i * 13.9 + seed) : Math.max(0, Math.min(1, s.y / height + shoulderSweep));
+    variations[i] = random(i * 17.3 + seed);
+    overshoots[i] = .6 + random(i * 21.1 + seed) * 3.5;
+    arcs[k] = (random(i * 25.9 + seed) - .5) * (ambient ? 4 : 42);
+    arcs[k + 1] = (random(i * 29.3 + seed) - .5) * (ambient ? 4 : 48);
+    arcs[k + 2] = (random(i * 31.7 + seed) - .5) * (ambient ? 1.5 : 2.2);
     const tint = .94 + random(i * 8.07 + seed) * .14;
     colors[k] = s.r / 255 * tint; colors[k + 1] = s.g / 255 * tint; colors[k + 2] = s.b / 255 * tint;
     seeds[i] = random(i * 9.73 + seed); sizes[i] = (ambient ? .9 + random(i * 7.3 + seed) * .45 : face ? 1.2 + random(i * 2.9 + seed) * .7 : 1.35 + random(i * 3.1 + seed) * .4)*settings.size;
     faces[i] = face ? 1 : 0;
     bodies[i] = layer === 'portrait' ? 1 : 0;
+    ambientFlags[i] = ambient ? 1 : 0;
     const faceTone = Math.max(0, Math.min(1, (s.tone - .10) / .56));
     const bodyTone = Math.max(0, Math.min(1, (s.tone - .12) / .76));
     const bodyVisibility = .28 + Math.pow(bodyTone, 1.45) * .72;
@@ -266,11 +296,16 @@ function buildLayer(portrait: PortraitData, viewW: number, viewH: number, compac
   geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   geometry.setAttribute('aTarget', new THREE.BufferAttribute(targets, 3));
   geometry.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
+  geometry.setAttribute('aArc', new THREE.BufferAttribute(arcs, 3));
   geometry.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 1));
   geometry.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
   geometry.setAttribute('aFace', new THREE.BufferAttribute(faces, 1));
   geometry.setAttribute('aBody', new THREE.BufferAttribute(bodies, 1));
   geometry.setAttribute('aOpacity', new THREE.BufferAttribute(opacities, 1));
+  geometry.setAttribute('aOrder', new THREE.BufferAttribute(orders, 1));
+  geometry.setAttribute('aVariation', new THREE.BufferAttribute(variations, 1));
+  geometry.setAttribute('aOvershoot', new THREE.BufferAttribute(overshoots, 1));
+  geometry.setAttribute('aAmbient', new THREE.BufferAttribute(ambientFlags, 1));
   let sampleMapUrl: string | undefined;
   if (includeSampleMap && layer === 'portrait') {
     const map = document.createElement('canvas'); map.width = width; map.height = height;
@@ -287,7 +322,8 @@ function buildLayer(portrait: PortraitData, viewW: number, viewH: number, compac
   return { geometry, sampleMapUrl, pointCount: samples.length };
 }
 
-function PortraitLayer({ portrait, layer, compact, pointer, startedAt, settings, debugSampleMap = false, onSampleMap }: { portrait: PortraitData; layer: PointLayer; compact: boolean; pointer: React.MutableRefObject<{ x: number; y: number; active: boolean }>; startedAt: React.MutableRefObject<number>; settings:PortraitSettings; debugSampleMap?: boolean; onSampleMap?: (url: string, count: number) => void }) {
+type PointerState = { x: number; y: number; active: boolean; mode: number; rippleAt: number; rippleStrength: number };
+function PortraitLayer({ portrait, layer, compact, pointer, startedAt, settings, reduced = false, debugSampleMap = false, onSampleMap }: { portrait: PortraitData; layer: PointLayer; compact: boolean; pointer: React.MutableRefObject<PointerState>; startedAt: React.MutableRefObject<number>; settings:PortraitSettings; reduced?: boolean; debugSampleMap?: boolean; onSampleMap?: (url: string, count: number) => void }) {
   const material = useRef<THREE.ShaderMaterial>(null);
   const { size, gl } = useThree();
   const built = useMemo(() => buildLayer(portrait, size.width, size.height, compact, layer, layer === 'face' ? 223 : layer === 'ambient' ? 881 : 519, settings, debugSampleMap), [portrait, size.width, size.height, compact, layer, settings.intensity, settings.size, debugSampleMap]);
@@ -298,31 +334,46 @@ function PortraitLayer({ portrait, layer, compact, pointer, startedAt, settings,
   useFrame((_, delta) => {
     if (!material.current) return;
     if (document.visibilityState === 'hidden') return;
-    const reduced=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const motionReduced=reduced || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const dt=Math.min(delta,.05);
-    if(!reduced){motionClock.current.time+=dt*settings.speed;motionClock.current.elapsed+=dt*settings.speed;}
+    if(!motionReduced){motionClock.current.time+=dt*settings.speed;motionClock.current.elapsed+=dt*settings.speed;}
     const u = material.current.uniforms;
     u.uTime.value = motionClock.current.time;
-    u.uProgress.value = reduced ? 1 : Math.min(1, motionClock.current.elapsed / ASSEMBLY_SECONDS);
+    u.uProgress.value = motionReduced ? 1 : Math.min(1, motionClock.current.elapsed / ASSEMBLY_SECONDS);
     u.uPixelRatio.value = gl.getPixelRatio();
     u.uBrightness.value=settings.brightness;
     u.uSensitivity.value=settings.sensitivity;
     u.uPointer.value.set(pointer.current.x, pointer.current.y);
-    u.uPointerActive.value += ((pointer.current.active ? 1 : 0) - u.uPointerActive.value) * .06;
+    u.uPointerActive.value += ((pointer.current.active && !motionReduced ? 1 : 0) - u.uPointerActive.value) * Math.min(1,dt*7);
+    u.uPointerMode.value += (pointer.current.mode - u.uPointerMode.value) * Math.min(1,dt*8);
+    u.uPointerRadius.value = size.width < 600 ? 88 : 138;
+    u.uRippleAge.value = pointer.current.rippleAt ? Math.max(0,performance.now()/1000-pointer.current.rippleAt) : 20;
+    u.uRippleStrength.value = motionReduced ? 0 : pointer.current.rippleStrength;
+    u.uMotionEnabled.value = motionReduced ? 0 : 1;
   });
-  const uniforms = useMemo(() => ({ uTime: { value: 0 }, uProgress: { value: 0 }, uPixelRatio: { value: 1 }, uBrightness:{value:1}, uSensitivity:{value:1}, uPointer: { value: new THREE.Vector2() }, uPointerActive: { value: 0 } }), []);
+  const uniforms = useMemo(() => ({ uTime: { value: 0 }, uProgress: { value: 0 }, uPixelRatio: { value: 1 }, uBrightness:{value:1}, uSensitivity:{value:1}, uPointer: { value: new THREE.Vector2() }, uPointerActive: { value: 0 }, uPointerMode:{value:0}, uPointerRadius:{value:138}, uRippleAge:{value:20}, uRippleStrength:{value:0}, uMotionEnabled:{value:1} }), []);
   return <points geometry={geometry} frustumCulled={false} renderOrder={layer === 'face' ? 2 : layer === 'portrait' ? 1 : 0}>
     <shaderMaterial ref={material} vertexShader={vertexShader} fragmentShader={fragmentShader} uniforms={uniforms} transparent depthWrite={false} toneMapped={false} blending={THREE.AdditiveBlending} />
   </points>;
 }
 
-function DustScene({ portrait, compact, pointer, startedAt, settings, bodyOnly = false, debugSampleMap = false, onSampleMap }: { portrait: PortraitData; compact: boolean; pointer: React.MutableRefObject<{ x: number; y: number; active: boolean }>; startedAt: React.MutableRefObject<number>; settings:PortraitSettings; bodyOnly?: boolean; debugSampleMap?: boolean; onSampleMap?: (url: string, count: number) => void }) {
+function DustScene({ portrait, compact, pointer, startedAt, settings, reduced = false, bodyOnly = false, debugSampleMap = false, onSampleMap }: { portrait: PortraitData; compact: boolean; pointer: React.MutableRefObject<PointerState>; startedAt: React.MutableRefObject<number>; settings:PortraitSettings; reduced?: boolean; bodyOnly?: boolean; debugSampleMap?: boolean; onSampleMap?: (url: string, count: number) => void }) {
   const { size, set } = useThree();
   useEffect(() => { const camera = new THREE.OrthographicCamera(-size.width / 2, size.width / 2, size.height / 2, -size.height / 2, .1, 30); camera.position.set(0, 0, 8); camera.updateProjectionMatrix(); set({ camera }); }, [size.width, size.height, set]);
+  useFrame((state, delta) => {
+    const camera = state.camera;
+    const motionReduced = reduced || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const tx = motionReduced ? 0 : pointer.current.x * .018;
+    const ty = motionReduced ? 0 : pointer.current.y * .018;
+    const blend = 1 - Math.exp(-Math.min(delta,.05) * .7);
+    camera.position.x += (tx-camera.position.x)*blend;
+    camera.position.y += (ty-camera.position.y)*blend;
+    camera.lookAt(0,0,0);
+  });
   return <>
-    {!bodyOnly && <PortraitLayer portrait={portrait} layer="ambient" compact={compact} pointer={pointer} startedAt={startedAt} settings={settings}/>}
-    <PortraitLayer portrait={portrait} layer="portrait" compact={compact} pointer={pointer} startedAt={startedAt} settings={settings} debugSampleMap={debugSampleMap} onSampleMap={onSampleMap}/>
-    {!bodyOnly && <PortraitLayer portrait={portrait} layer="face" compact={compact} pointer={pointer} startedAt={startedAt} settings={settings}/>}
+    {!bodyOnly && <PortraitLayer portrait={portrait} layer="ambient" compact={compact} pointer={pointer} startedAt={startedAt} settings={settings} reduced={reduced}/>}
+    <PortraitLayer portrait={portrait} layer="portrait" compact={compact} pointer={pointer} startedAt={startedAt} settings={settings} reduced={reduced} debugSampleMap={debugSampleMap} onSampleMap={onSampleMap}/>
+    {!bodyOnly && <PortraitLayer portrait={portrait} layer="face" compact={compact} pointer={pointer} startedAt={startedAt} settings={settings} reduced={reduced}/>}
   </>;
 }
 
@@ -335,7 +386,7 @@ export default function DustPortrait({ imageUrl, className = '', reduced = false
   const [sampleMapUrl, setSampleMapUrl] = useState<string>();
   const [bodyParticleCount, setBodyParticleCount] = useState(0);
   const [processingError, setProcessingError] = useState(false);
-  const pointer = useRef({ x: 0, y: 0, active: false });
+  const pointer = useRef<PointerState>({ x: 0, y: 0, active: false, mode: 0, rippleAt: 0, rippleStrength: 0 });
   const startedAt = useRef(0);
   const completed = useRef(false);
   useEffect(()=>{startedAt.current=0;completed.current=false;},[replayKey]);
@@ -352,21 +403,38 @@ export default function DustPortrait({ imageUrl, className = '', reduced = false
     return () => { cancelled = true; };
   }, [imageUrl, debugMode, debugBody]);
   useEffect(() => {
-    if (!portrait || reduced) return;
-    const delay=reduced?50:(REVEAL_SECONDS + .2) / settings.speed * 1000;
+    if (!portrait) return;
+    const systemReduced=reduced || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const delay=systemReduced?50:(REVEAL_SECONDS + .2) / settings.speed * 1000;
     const timer = window.setTimeout(() => { if (!completed.current) { completed.current = true; onComplete?.(); } }, delay);
     return () => window.clearTimeout(timer);
   }, [portrait, reduced, onComplete, replayKey, settings.speed]);
   const move = (event: React.PointerEvent<HTMLDivElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
-    pointer.current = { x: event.clientX - rect.left - rect.width / 2, y: rect.height / 2 - (event.clientY - rect.top), active: true };
+    pointer.current.x = event.clientX - rect.left - rect.width / 2;
+    pointer.current.y = rect.height / 2 - (event.clientY - rect.top);
+    pointer.current.active = true;
+    pointer.current.mode = event.pointerType === 'mouse' && (event.shiftKey || event.buttons > 0) ? 1 : 0;
   };
-  const leave = () => { pointer.current.active = false; };
+  const press = (event: React.PointerEvent<HTMLDivElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    pointer.current.x = event.clientX - rect.left - rect.width / 2;
+    pointer.current.y = rect.height / 2 - (event.clientY - rect.top);
+    pointer.current.active = true;
+    pointer.current.mode = event.pointerType === 'mouse' ? 1 : 0;
+    pointer.current.rippleAt = performance.now()/1000;
+    pointer.current.rippleStrength = 1;
+  };
+  const release = (event: React.PointerEvent<HTMLDivElement>) => {
+    pointer.current.mode = 0;
+    if (event.pointerType !== 'mouse') pointer.current.active = false;
+  };
+  const leave = () => { pointer.current.active = false; pointer.current.mode = 0; };
   const onSampleMap = useCallback((url: string, count: number) => { setSampleMapUrl(url); setBodyParticleCount(count); }, []);
-  const canvas = <Canvas camera={{ position: [0, 0, 8], near: .1, far: 30 }} dpr={[1, 1.7]} gl={{ alpha: false, antialias: false, powerPreference: 'high-performance' }} onCreated={({ gl }) => { gl.setClearColor('#000000', 1); }}>
-    <color attach="background" args={['#000000']}/>{portrait && <Suspense fallback={null}><DustScene key={replayKey} portrait={portrait} compact={compact} pointer={pointer} startedAt={startedAt} settings={settings} bodyOnly={debugBody} debugSampleMap={debugBody} onSampleMap={onSampleMap}/></Suspense>}
+  const canvas = <Canvas camera={{ position: [0, 0, 8], near: .1, far: 30 }} dpr={[1, 1.5]} gl={{ alpha: false, antialias: false, powerPreference: 'high-performance' }} onCreated={({ gl }) => { gl.setClearColor('#000000', 1); }}>
+    <color attach="background" args={['#000000']}/>{portrait && <Suspense fallback={null}><DustScene key={replayKey} portrait={portrait} compact={compact} pointer={pointer} startedAt={startedAt} settings={settings} reduced={reduced} bodyOnly={debugBody} debugSampleMap={debugBody} onSampleMap={onSampleMap}/></Suspense>}
   </Canvas>;
-  return <div className={`dust-portrait ${className}`} onPointerMove={move} onPointerLeave={leave}>
+  return <div className={`dust-portrait ${className}`} onPointerMove={move} onPointerDown={press} onPointerUp={release} onPointerLeave={leave}>
     {!portrait && !debugMode && <div className={processingError ? 'portrait-error' : 'portrait-loading'}>{processingError ? 'Could not isolate the subject. Check your connection and try a clear portrait photo.' : 'isolating subject · gathering light'}</div>}
     {debugBody ? <><div className="portrait-body-stats">FACE · {portrait ? `p50 ${portrait.faceStats.p50.toFixed(2)} · p90 ${portrait.faceStats.p90.toFixed(2)} · mask ${(portrait.faceStats.maskCoverage * 100).toFixed(0)}%` : 'sampling…'} &nbsp; BODY · {portrait ? `1600px source · p50 ${portrait.bodyStats.p50.toFixed(2)} · p90 ${portrait.bodyStats.p90.toFixed(2)} · mask ${(portrait.bodyStats.maskCoverage * 100).toFixed(0)}% · ${bodyParticleCount.toLocaleString()} samples` : 'sampling…'}</div><div className="portrait-debug-grid portrait-body-debug-grid">
       <figure className="portrait-debug-cutout">{portrait?.bodyOriginalUrl ? <img src={portrait.bodyOriginalUrl} alt="Original high-resolution body crop from the upload"/> : <span>Reading original body pixels…</span>}<figcaption>A · Original body crop</figcaption></figure>
