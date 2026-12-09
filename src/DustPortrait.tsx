@@ -4,22 +4,40 @@ import * as THREE from 'three';
 import { readPortraitPixels, type FaceMotionData } from './portraitSegmentation';
 
 type PortraitData = { pixels: ImageData; width: number; height: number; bodySource: ImageData; bodyWidth: number; bodyHeight: number; bodyPixels: ImageData; faceMotion?: FaceMotionData; faceStats: RegionStats; bodyStats: RegionStats; cutoutUrl?: string; bodyOriginalUrl?: string; bodyContrastUrl?: string };
-type PointLayer = 'face' | 'portrait' | 'ambient';
+type PointLayer = 'portrait' | 'ambient';
 type BuiltLayer = { geometry: THREE.BufferGeometry; sampleMapUrl?: string; pointCount: number };
 type RegionStats = { opaquePixels: number; maskCoverage: number; mean: number; p50: number; p90: number };
 export type PortraitSettings = { intensity:number; size:number; speed:number; brightness:number; sensitivity:number };
 const defaultSettings:PortraitSettings={intensity:1,size:1,speed:1,brightness:1,sensitivity:1};
 const ASSEMBLY_SECONDS = 10.2;
 const REVEAL_SECONDS = 11.15;
+const ASCII_CHARS = ' .:-=+*#%@';
+let asciiAtlas: THREE.CanvasTexture | undefined;
+
+function getAsciiAtlas() {
+  if (asciiAtlas) return asciiAtlas;
+  const cellW = 32, cellH = 48;
+  const canvas = document.createElement('canvas');
+  canvas.width = cellW * ASCII_CHARS.length; canvas.height = cellH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Could not create the ASCII character atlas.');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = '#fff'; ctx.font = '44px monospace'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  for (let i = 1; i < ASCII_CHARS.length; i++) ctx.fillText(ASCII_CHARS[i], i * cellW + cellW / 2, cellH / 2 + 1);
+  asciiAtlas = new THREE.CanvasTexture(canvas);
+  asciiAtlas.minFilter = THREE.LinearFilter; asciiAtlas.magFilter = THREE.LinearFilter;
+  asciiAtlas.generateMipmaps = false; asciiAtlas.needsUpdate = true;
+  return asciiAtlas;
+}
 
 const vertexShader = `
  uniform float uTime; uniform float uProgress; uniform float uPixelRatio; uniform float uBrightness; uniform float uSensitivity; uniform vec2 uPointer; uniform vec2 uViewport; uniform float uPointerActive; uniform float uPointerMode; uniform float uPointerRadius; uniform float uRippleAge; uniform float uRippleStrength; uniform float uMotionEnabled;
- attribute vec3 aTarget; attribute vec3 aColor; attribute vec3 aArc; attribute float aSeed; attribute float aSize; attribute float aFace; attribute float aBody; attribute float aOpacity; attribute float aOrder; attribute float aVariation; attribute float aOvershoot; attribute float aAmbient; attribute vec2 aMotionMask;
- varying vec3 vColor; varying float vAlpha; varying float vSeed; varying float vFace; varying float vBody; varying float vOpacity; varying float vAssembleGlow; varying float vRipple; varying float vTrail; varying vec2 vTrailDirection;
+ attribute vec3 aTarget; attribute vec4 aColor; attribute vec3 aArc; attribute float aSeed; attribute float aSize; attribute vec2 aRegion; attribute float aOpacity; attribute float aOrder; attribute vec2 aTiming; attribute float aAmbient; attribute vec2 aMotionMask;
+ varying vec3 vColor; varying float vAlpha; varying float vSeed; varying float vFace; varying float vBody; varying float vOpacity; varying float vAssembleGlow; varying float vRipple; varying float vTrail; varying vec2 vTrailDirection; varying float vGlyphIndex;
  void main(){
    const float PI=3.14159265359;
-   float delay=mix(.012,.62,aOrder)+aVariation*.075;
-   float phase=clamp((uProgress*(.96+aVariation*.08)-delay)/max(.12,1.0-delay),0.0,1.0);
+   float delay=mix(.012,.62,aOrder)+aTiming.x*.075;
+   float phase=clamp((uProgress*(.96+aTiming.x*.08)-delay)/max(.12,1.0-delay),0.0,1.0);
    float eased=phase*phase*(3.0-2.0*phase);
    vec3 travel=aTarget-position;
    vec3 p=mix(position,aTarget,eased);
@@ -27,14 +45,17 @@ const vertexShader = `
    p+=aArc*curve;
    float flow=sin(PI*phase)*(1.0-phase);
    float swirlSign=step(.5,aSeed)*2.0-1.0;
-   p.xy+=vec2(-travel.y,travel.x)*flow*(.035+.055*aVariation)*swirlSign;
+   p.xy+=vec2(-travel.y,travel.x)*flow*(.035+.055*aTiming.x)*swirlSign;
    float eddyAngle=uTime*.42+aSeed*6.28318;
    vec2 eddy=vec2(cos(eddyAngle),sin(eddyAngle))*flow*3.2*(1.0-aAmbient);
    p.xy+=eddy;
-   float overshoot=exp(-pow((phase-.855)/.078,2.0))*aOvershoot*(1.0-phase);
+   float overshoot=exp(-pow((phase-.855)/.078,2.0))*(.6+aTiming.y*3.5)*(1.0-phase);
    p+=normalize(travel+vec3(.0001))*overshoot;
    float settled=smoothstep(.72,1.0,phase)*uMotionEnabled;
    p.xy+=vec2(sin(uTime*.34+aSeed*42.0),cos(uTime*.31+aSeed*37.0))*(.42*settled*aAmbient);
+   float aFace=aRegion.x; float aBody=aRegion.y;
+   p.y+=sin(uTime*.58)*.24*aBody*settled;
+   p.xy+=vec2(sin(uTime*.22+aSeed*4.0),cos(uTime*.19+aSeed*5.0))*.08*aFace*settled;
    // Source-normalized eye and hair masks provide subtle, independent motion.
    vec2 gaze=vec2(clamp(uPointer.x/max(1.0,uViewport.x*.5),-1.0,1.0),clamp(uPointer.y/max(1.0,uViewport.y*.5),-1.0,1.0));
    p.xy+=gaze*vec2(2.2,1.25)*aMotionMask.x*uPointerActive*settled;
@@ -56,8 +77,9 @@ const vertexShader = `
    float sparkle=.82+.18*sin(uTime*2.1+aSeed*91.0);
    float trail=smoothstep(.08,.48,flow)*(.22+.78*(1.0-phase))*(1.0-aAmbient);
    vec2 trailDirection=normalize(mix(aArc.xy,travel.xy,.65)+vec2(.001));
-   gl_PointSize=clamp(aSize*sparkle*(1.0+trail*.48+field*.16+wave*.12)*uPixelRatio,.8,5.4);
-   vColor=aColor; vSeed=aSeed; vFace=aFace; vBody=aBody; vOpacity=aOpacity;
+   gl_PointSize=clamp(aSize*sparkle*(1.0+trail*.08+field*.08+wave*.06)*uPixelRatio,1.2,12.0);
+   vColor=aColor.rgb; vSeed=aSeed; vFace=aFace; vBody=aBody; vOpacity=aOpacity;
+   vGlyphIndex=aColor.a;
    float scanFront=smoothstep(aOrder-.13,aOrder+.08,uProgress);
    vAssembleGlow=exp(-pow((uProgress-(.018+aOrder*.66))/.07,2.0))*uMotionEnabled;
    vRipple=wave;
@@ -72,42 +94,28 @@ const vertexShader = `
  }
 `;
 const fragmentShader = `
- uniform float uBrightness;
- varying vec3 vColor; varying float vAlpha; varying float vSeed; varying float vFace; varying float vBody; varying float vOpacity; varying float vAssembleGlow; varying float vRipple; varying float vTrail; varying vec2 vTrailDirection;
+ uniform float uBrightness; uniform sampler2D uGlyphAtlas; uniform float uGlyphCount;
+ varying vec3 vColor; varying float vAlpha; varying float vSeed; varying float vFace; varying float vBody; varying float vOpacity; varying float vAssembleGlow; varying float vRipple; varying float vTrail; varying vec2 vTrailDirection; varying float vGlyphIndex;
  void main(){
-   vec2 q=gl_PointCoord-vec2(.5);
-   vec2 trailAxis=normalize(vTrailDirection+vec2(.0001));
-   vec2 trailNormal=vec2(-trailAxis.y,trailAxis.x);
-   q=vec2(dot(q,trailAxis)/(1.0+vTrail*1.7),dot(q,trailNormal));
-   float r=length(q);
-   float core=exp(-r*r*36.0); float halo=exp(-r*r*13.0);
-   float dust=core*.9+halo*.18;
-   float alpha=dust*vAlpha*vOpacity*(.92+.08*sin(vSeed*900.0));
-   if(alpha<.018) discard;
-   // Keep face rendering unchanged. The old shared 2.35 gain clipped body RGB before
-   // compositing, erasing clothing luminance differences that exist in the source map.
-   float faceGain=2.35+core*.42;
-   vec3 faceColor=min(vec3(1.0),vColor*faceGain);
-   // Soft-knee body transfer retains shirt folds and shadow separation without clipping
-   // all mid/high source tones to white as the previous linear gain did.
-   vec3 bodyColor=vec3(1.0)-exp(-vColor*2.4)+core*.035;
-   vec3 particleColor=mix(faceColor,bodyColor,vBody)*uBrightness;
-   particleColor+=vec3(1.0,.71,.34)*(vAssembleGlow*.13+vRipple*.10);
-   gl_FragColor=vec4(particleColor,min(1.0,alpha*1.8));
+   float index=floor(vGlyphIndex+.5);
+   vec2 atlasUv=vec2((index+gl_PointCoord.x)/uGlyphCount,gl_PointCoord.y);
+   float glyph=texture2D(uGlyphAtlas,atlasUv).a;
+   if(glyph<.08) discard;
+   float shimmer=.94+.06*sin(vSeed*61.0);
+   float alpha=glyph*vAlpha*vOpacity*shimmer;
+   if(alpha<.035) discard;
+   vec3 glyphColor=clamp(vColor*uBrightness+vec3(.035,.027,.015)+vec3(1.0,.71,.34)*(vAssembleGlow*.10+vRipple*.08),0.0,1.0);
+   gl_FragColor=vec4(glyphColor,alpha);
    #include <tonemapping_fragment>
    #include <colorspace_fragment>
  }
 `;
 
 function random(seed: number) { const n = Math.sin(seed * 127.1 + 311.7) * 43758.5453; return n - Math.floor(n); }
+function clamp(value:number, min=0, max=1) { return Math.max(min,Math.min(max,value)); }
 function smoothstep01(value: number, start: number, end: number) { const t = Math.max(0, Math.min(1, (value - start) / (end - start))); return t * t * (3 - 2 * t); }
 // A soft oval around the head replaces the old horizontal face/body row split.
 // The face core remains untouched; only the overlap at hairline, neck and shoulders blends.
-function faceBlendWeight(x: number, y: number, width: number, height: number) {
-  const dx = (x / width - .5) / .30, dy = (y / height - .20) / .19;
-  return 1 - smoothstep01(Math.hypot(dx, dy), .88, 1.12);
-}
-
 function measureRegion(image: ImageData, width: number, height: number, region: (x: number, y: number) => boolean): RegionStats {
   const hist = new Uint32Array(256); let opaquePixels = 0, alphaSum = 0, luminanceSum = 0, regionPixels = 0;
   for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
@@ -123,8 +131,8 @@ function measureRegion(image: ImageData, width: number, height: number, region: 
   return { opaquePixels, maskCoverage: alphaSum / Math.max(1, regionPixels), mean: luminanceSum / Math.max(1, opaquePixels), p50: q(.5), p90: q(.9) };
 }
 
-/** Locally normalizes luminance on the body only, preserving alpha and channel color differences. */
-function enhanceBodyContrast(source: ImageData, width: number, height: number, includePreview: boolean) {
+/** Applies the same restrained local-contrast map to every part of the subject. */
+function enhancePortraitContrast(source: ImageData, width: number, height: number, includePreview: boolean) {
   const output = new ImageData(new Uint8ClampedArray(source.data), width, height);
   const stride = width + 1, integral = new Float64Array(stride * (height + 1)), integralSq = new Float64Array(stride * (height + 1)), integralAlpha = new Float64Array(stride * (height + 1));
   const luminance = new Float32Array(width * height), histogram = new Uint32Array(256);
@@ -134,8 +142,7 @@ function enhanceBodyContrast(source: ImageData, width: number, height: number, i
       const i = (y * width + x) * 4, l = (source.data[i] * .2126 + source.data[i + 1] * .7152 + source.data[i + 2] * .0722) / 255;
       luminance[y * width + x] = l;
       const alpha = source.data[i + 3] / 255;
-      const bodyWeight = 1 - faceBlendWeight(x, y, width, height);
-      if (alpha > .27 && bodyWeight > .01) histogram[Math.min(255, Math.round(l * 255))] += Math.max(1, Math.round(bodyWeight * 4));
+      if (alpha > .18) histogram[Math.min(255, Math.round(l * 255))]++;
       rowSum += l * alpha; rowSq += l * l * alpha; rowAlpha += alpha;
       const k = (y + 1) * stride + x + 1, above = y * stride + x + 1;
       integral[k] = integral[above] + rowSum; integralSq[k] = integralSq[above] + rowSq; integralAlpha[k] = integralAlpha[above] + rowAlpha;
@@ -152,10 +159,7 @@ function enhanceBodyContrast(source: ImageData, width: number, height: number, i
     let count = 0;
     for (let y = yStart; y < yEnd; y++) for (let x = xStart; x < xEnd; x++) {
       const i = (y * width + x) * 4; if (source.data[i + 3] < 70) continue;
-      const bodyWeight = 1 - faceBlendWeight(x, y, width, height);
-      if (bodyWeight <= .01) continue;
-      const weight = Math.max(1, Math.round(bodyWeight * 4));
-      hist[Math.min(255, Math.round(luminance[y * width + x] * 255))] += weight; count += weight;
+      hist[Math.min(255, Math.round(luminance[y * width + x] * 255))]++; count++;
     }
     if (!count) continue;
     const clipLimit = Math.max(3, Math.round(count / 256 * 1.8)); let excess = 0;
@@ -178,8 +182,6 @@ function enhanceBodyContrast(source: ImageData, width: number, height: number, i
   for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
     const p = y * width + x, i = p * 4;
     if (source.data[i + 3] < 25) continue;
-    const transition = 1 - faceBlendWeight(x, y, width, height);
-    if (transition <= .01) continue;
     const l = luminance[p];
     const box = (r: number) => {
       const left = Math.max(0, x - r), right = Math.min(width, x + r + 1), top = Math.max(0, y - r), bottom = Math.min(height, y + r + 1);
@@ -196,7 +198,7 @@ function enhanceBodyContrast(source: ImageData, width: number, height: number, i
     const detailBase = normalized * .75 + localEqualized * .25;
     const enhanced = Math.max(.08, Math.min(.92, .12 + detailBase * .62 + highPass * .14 + midPass * .10));
     // A luminance offset reveals dark cloth while preserving local folds and color separation.
-    const delta = (enhanced - l) * 255 * transition;
+    const delta = (enhanced - l) * 255;
     output.data[i] = Math.max(0, Math.min(255, source.data[i] + delta));
     output.data[i + 1] = Math.max(0, Math.min(255, source.data[i + 1] + delta));
     output.data[i + 2] = Math.max(0, Math.min(255, source.data[i + 2] + delta));
@@ -214,89 +216,66 @@ function enhanceBodyContrast(source: ImageData, width: number, height: number, i
     const detailCropContext = detailCrop.getContext('2d'); detailCropContext?.drawImage(enhancedCanvas, 0, cropTop, width, cropHeight, 0, 0, width, cropHeight);
     bodyOriginalUrl = originalCrop.toDataURL('image/png'); bodyContrastUrl = detailCrop.toDataURL('image/png');
   }
-  return { bodyPixels: output, bodyOriginalUrl, bodyContrastUrl, stats: measureRegion(source, width, height, (x, y) => faceBlendWeight(x, y, width, height) < .5) };
+  return { bodyPixels: output, bodyOriginalUrl, bodyContrastUrl, stats: measureRegion(source, width, height, () => true) };
 }
 
 function buildLayer(portrait: PortraitData, viewW: number, viewH: number, compact: boolean, layer: PointLayer, seed: number, settings:PortraitSettings, includeSampleMap = false): BuiltLayer {
-  const face = layer === 'face';
   const ambient = layer === 'ambient';
-  const pixels = layer === 'portrait' ? portrait.bodyPixels : portrait.pixels;
-  const width = layer === 'portrait' ? portrait.bodyWidth : portrait.width;
-  const height = layer === 'portrait' ? portrait.bodyHeight : portrait.height;
+  // The portrait uses one source at one resolution: original RGB with the segmentation
+  // alpha applied. No face/body crops or separately enhanced image are composited.
+  const pixels = portrait.bodyPixels;
+  const width = portrait.bodyWidth;
+  const height = portrait.bodyHeight;
   const mobile = viewW < 600;
   const aspect = width / height;
   const drawH = Math.min(viewH * (compact ? .62 : .72), viewW * .82 / aspect);
   const drawW = drawH * aspect;
-  const maxPoints = ambient ? Math.round((mobile ? 650 : 1250)*settings.intensity) : face ? Math.round((mobile ? 23000 : 42000)*settings.intensity) : Math.min(mobile ? 75000 : 160000, Math.max(1800, Math.round(drawW * drawH * 1.2*settings.intensity)));
-  const targetCount = maxPoints;
-  const faceX0 = width * .20, faceX1 = width * .80, faceY0 = height * .025, faceY1 = height * .44;
-  const faceArea = (faceX1 - faceX0) * (faceY1 - faceY0);
-  const samplingArea = face ? faceArea : width * height * .62;
-  const baseStride = Math.floor(Math.sqrt(samplingArea / (targetCount * .78)));
-  // The face uses its established grid exactly. Body samples are then thinned by both the
-  // foreground alpha and the edge/detail probability below, so estimate those losses from the
-  // measured body mask before choosing a grid. The face keeps its established sampling untouched.
-  const bodyRetention = Math.max(.12, Math.min(.42, portrait.bodyStats.maskCoverage * .42));
-  const stride = face
-    ? Math.max(1, baseStride)
-    : Math.max(1, Math.floor(Math.sqrt(samplingArea * bodyRetention / targetCount)));
-  const samples: { x: number; y: number; r: number; g: number; b: number; alpha: number; tone: number; weight: number }[] = [];
+  const maxPoints = ambient ? Math.round((mobile ? 650 : 1250)*settings.intensity) : Math.min(mobile ? 18000 : 42000, Math.max(7000, Math.round(drawW * drawH * .18 * settings.intensity)));
+  let cellW = (mobile ? 3.25 : 2.85) / Math.sqrt(Math.max(.5, settings.intensity));
+  let columns = Math.max(2, Math.floor(drawW / cellW)), rows = Math.max(2, Math.floor(drawH / (cellW * 1.34)));
+  if (!ambient && columns * rows > maxPoints) {
+    cellW *= Math.sqrt(columns * rows / maxPoints);
+    columns = Math.max(2, Math.floor(drawW / cellW)); rows = Math.max(2, Math.floor(drawH / (cellW * 1.34)));
+  }
+  const samples: { x: number; y: number; r: number; g: number; b: number; alpha: number; tone: number; weight: number; rank:number; glyph:number }[] = [];
   if (ambient) {
-    for (let i = 0; i < maxPoints; i++) samples.push({ x: random(i * 4.1 + seed) * width, y: random(i * 8.3 + seed) * height, r: 235, g: 216, b: 170, alpha: 1, tone: 1, weight: 1 });
+      for (let i = 0; i < maxPoints; i++) samples.push({ x: random(i * 4.1 + seed) * width, y: random(i * 8.3 + seed) * height, r: 235, g: 216, b: 170, alpha: 1, tone: 1, weight: 1, rank: 1, glyph: 1 + Math.floor(random(i * 13.3 + seed) * 3) });
   } else {
-    for (let y = 0; y < height; y += stride) for (let x = 0; x < width; x += stride) {
-      const inFace = x >= faceX0 && x <= faceX1 && y >= faceY0 && y <= faceY1;
-      const faceWeight = faceBlendWeight(x, y, width, height), bodyWeight = 1 - faceWeight;
-      if (face ? (!inFace || faceWeight < .01) : bodyWeight < .01) continue;
-      const i = (y * width + x) * 4, a = pixels.data[i + 3] / 255;
-      if (a < .28) continue;
-      let detailWeight = 1;
-      // Slightly lift dark source tones while retaining color and detail.
+    // One stable glyph cell per source region replaces the old random point cloud.
+    for (let row = 0; row < rows; row++) for (let col = 0; col < columns; col++) {
+      const x = (col + .5) * width / columns, y = (row + .5) * height / rows;
+      const px = Math.min(width - 1, Math.floor(x)), py = Math.min(height - 1, Math.floor(y));
+      const i = (py * width + px) * 4, a = pixels.data[i + 3] / 255;
+      if (a < .08) continue;
       const lum = (pixels.data[i] * .2126 + pixels.data[i + 1] * .7152 + pixels.data[i + 2] * .0722) / 255;
-      if (!face) {
-        const lx = Math.max(0, x - 2), rx = Math.min(width - 1, x + 2), ty = Math.max(0, y - 2), by = Math.min(height - 1, y + 2);
-        const li = (y * width + lx) * 4, ri = (y * width + rx) * 4, ti = (ty * width + x) * 4, bi = (by * width + x) * 4;
-        const luma = (at: number) => (pixels.data[at] * .2126 + pixels.data[at + 1] * .7152 + pixels.data[at + 2] * .0722) / 255;
-        const alphaAt = (at: number) => pixels.data[at + 3] / 255;
-        const alphaEdge = Math.abs(alphaAt(ri) - alphaAt(li)) + Math.abs(alphaAt(bi) - alphaAt(ti));
-        const edge = Math.min(1, (Math.abs(luma(ri) - luma(li)) + Math.abs(luma(bi) - luma(ti))) * 1.2 + alphaEdge * 1.6);
-        // Keep every foreground source sample. The previous stochastic rejection removed
-        // roughly half of the clothing pixels after mask filtering; weight edge samples instead
-        // so folds and contours gain emphasis without losing the underlying image texture.
-        detailWeight = .78 + Math.min(1, edge * 1.4) * .22;
-      }
-      const lift = face ? .72 + Math.pow(lum, .72) * .58 : 1;
-      const jitterX = (random(x * 1.71 + y * 3.17 + seed) - .5) * .88;
-      const jitterY = (random(x * 4.39 + y * 2.17 + seed) - .5) * .88;
-      const faceLift = face ? 1.12 : 1.12;
-      const red = Math.min(255, pixels.data[i] * lift * faceLift + (face ? 34 : 8));
-      const green = Math.min(255, pixels.data[i + 1] * lift * faceLift + (face ? 28 : 7));
-      const blue = Math.min(255, pixels.data[i + 2] * lift * faceLift + (face ? 20 : 6));
-      const warm = 126 + lum * 92;
-      const contrast = (channel: number, floor: number, range: number) => floor + Math.pow(channel / 255, face ? .78 : .95) * range;
-      samples.push({ x: x + jitterX * stride, y: y + jitterY * stride, r: contrast(red, face ? 2 : 12, 225) * .9 + warm * .1, g: contrast(green, face ? 2 : 12, 210) * .9 + (warm - 12) * .1, b: contrast(blue, face ? 4 : 16, 190) * .9 + (warm - 32) * .1, alpha: a, tone: lum, weight: face ? faceWeight : bodyWeight * detailWeight });
-    }
-    if (samples.length > maxPoints) {
-      const every = samples.length / maxPoints;
-      for (let i = 0; i < maxPoints; i++) samples[i] = samples[Math.floor(i * every)];
-      samples.length = maxPoints;
+      const left = Math.max(0, px - 2), right = Math.min(width - 1, px + 2), top = Math.max(0, py - 2), bottom = Math.min(height - 1, py + 2);
+      const lumaAt = (sx:number, sy:number) => { const j=(sy*width+sx)*4; return (pixels.data[j]*.2126+pixels.data[j+1]*.7152+pixels.data[j+2]*.0722)/255; };
+      const edge = Math.min(1, Math.abs(lumaAt(right,py)-lumaAt(left,py))*1.4 + Math.abs(lumaAt(px,bottom)-lumaAt(px,top))*1.4);
+      const detailWeight = .8 + edge * .7;
+      const mappedLuma = .12 + .82 * Math.sqrt(lum);
+      const red = Math.max(0, Math.min(255, (mappedLuma + (pixels.data[i] / 255 - lum) * .32 + .025) * 255));
+      const green = Math.max(0, Math.min(255, (mappedLuma + (pixels.data[i + 1] / 255 - lum) * .32 + .012) * 255));
+      const blue = Math.max(0, Math.min(255, (mappedLuma + (pixels.data[i + 2] / 255 - lum) * .32) * 255));
+      const tone = clamp((lum - .015) / .88 + edge * .08);
+      const glyph = Math.max(1, Math.min(ASCII_CHARS.length - 1, Math.round(Math.pow(tone, .78) * (ASCII_CHARS.length - 1))));
+      samples.push({ x, y, r: red, g: green, b: blue, alpha: a, tone, weight: detailWeight, rank: random(row * columns + col + seed), glyph });
     }
   }
-  const positions = new Float32Array(samples.length * 3), targets = new Float32Array(samples.length * 3), colors = new Float32Array(samples.length * 3), arcs = new Float32Array(samples.length * 3);
-  const seeds = new Float32Array(samples.length), sizes = new Float32Array(samples.length), faces = new Float32Array(samples.length), bodies = new Float32Array(samples.length), opacities = new Float32Array(samples.length), orders = new Float32Array(samples.length), variations = new Float32Array(samples.length), overshoots = new Float32Array(samples.length), ambientFlags = new Float32Array(samples.length), motionMasks = new Float32Array(samples.length * 2);
+  const positions = new Float32Array(samples.length * 3), targets = new Float32Array(samples.length * 3), colors = new Float32Array(samples.length * 4), arcs = new Float32Array(samples.length * 3);
+  const seeds = new Float32Array(samples.length), sizes = new Float32Array(samples.length), regions = new Float32Array(samples.length * 2), opacities = new Float32Array(samples.length), orders = new Float32Array(samples.length), timings = new Float32Array(samples.length * 2), ambientFlags = new Float32Array(samples.length), motionMasks = new Float32Array(samples.length * 2);
   const left = -drawW / 2, top = drawH / 2;
   for (let i = 0; i < samples.length; i++) {
     const s = samples[i], k = i * 3;
     const tx = ambient ? (random(i * 3.73 + seed) - .5) * viewW : left + s.x / width * drawW;
     const ty = ambient ? (random(i * 7.19 + seed) - .5) * viewH : top - s.y / height * drawH;
-    const tz = ambient ? (random(i * 9.11 + seed) - .5) * 2.5 : (random(i * 2.31 + seed) - .5) * (face ? .07 : .22);
+    const tz = ambient ? (random(i * 9.11 + seed) - .5) * 2.5 : (random(i * 2.31 + seed) - .5) * .14;
     targets[k] = tx; targets[k + 1] = ty; targets[k + 2] = tz;
     if (ambient) {
       positions[k] = (random(i * 4.17 + seed) - .5) * viewW * 1.35;
       positions[k + 1] = (random(i * 5.31 + seed) - .5) * viewH * 1.3;
     } else {
       const startAngle = random(i * 4.17 + seed) * Math.PI * 2 + s.y / height * Math.PI * 1.4;
-      const startRadius = Math.sqrt(random(i * 5.31 + seed)) * drawH * (face ? .24 : .34);
+      const startRadius = Math.sqrt(random(i * 5.31 + seed)) * drawH * .29;
       positions[k] = tx + Math.cos(startAngle) * startRadius;
       positions[k + 1] = ty + Math.sin(startAngle) * startRadius;
     }
@@ -307,16 +286,16 @@ function buildLayer(portrait: PortraitData, viewW: number, viewH: number, compac
     const formationWave = Math.sin(vertical * Math.PI * 4 + lateral * Math.PI * 1.7) * .075;
     const layerJitter = (random(i * 33.7 + seed) - .5) * .055;
     orders[i] = ambient ? random(i * 13.9 + seed) : Math.max(0, Math.min(1, vertical * .72 + formationWave + layerJitter + shoulderSweep));
-    variations[i] = random(i * 17.3 + seed);
-    overshoots[i] = .6 + random(i * 21.1 + seed) * 3.5;
+    timings[i*2] = random(i * 17.3 + seed);
+    timings[i*2+1] = random(i * 21.1 + seed);
     arcs[k] = (random(i * 25.9 + seed) - .5) * (ambient ? 4 : 42);
     arcs[k + 1] = (random(i * 29.3 + seed) - .5) * (ambient ? 4 : 48);
     arcs[k + 2] = (random(i * 31.7 + seed) - .5) * (ambient ? 1.5 : 2.2);
-    const tint = .94 + random(i * 8.07 + seed) * .14;
-    colors[k] = s.r / 255 * tint; colors[k + 1] = s.g / 255 * tint; colors[k + 2] = s.b / 255 * tint;
-    seeds[i] = random(i * 9.73 + seed); sizes[i] = (ambient ? .9 + random(i * 7.3 + seed) * .45 : face ? 1.2 + random(i * 2.9 + seed) * .7 : 1.35 + random(i * 3.1 + seed) * .4)*settings.size;
-    faces[i] = face ? 1 : 0;
-    bodies[i] = layer === 'portrait' ? 1 : 0;
+    const tint = .97 + random(i * 8.07 + seed) * .06;
+    colors[i*4] = s.r / 255 * tint; colors[i*4 + 1] = s.g / 255 * tint; colors[i*4 + 2] = s.b / 255 * tint; colors[i*4 + 3] = s.glyph;
+    seeds[i] = random(i * 9.73 + seed); sizes[i] = (ambient ? .9 + random(i * 7.3 + seed) * .45 : cellW * 1.84)*settings.size;
+    regions[i*2] = 0;
+    regions[i*2+1] = layer === 'portrait' ? smoothstep01(s.y / height, .30, .50) : 0;
     ambientFlags[i] = ambient ? 1 : 0;
     const nx = s.x / width, ny = s.y / height;
     const gaussian = (dx: number, dy: number, rx: number, ry: number) => Math.exp(-((dx/rx)**2 + (dy/ry)**2) * 1.7);
@@ -325,32 +304,30 @@ function buildLayer(portrait: PortraitData, viewW: number, viewH: number, compac
     const irisMask = landmarks?.length
       ? Math.max(...landmarks.map(iris => gaussian(nx-iris.x,ny-iris.y,iris.radius*1.7,iris.radius*1.7)))
       : Math.max(gaussian(nx-.445, ny-.19, .018, .014), gaussian(nx-.555, ny-.19, .018, .014));
-    motionMasks[i*2] = face ? irisMask * faceBlendWeight(s.x,s.y,width,height) : 0;
+    motionMasks[i*2] = irisMask;
     const hairLeft = faceBounds?.left ?? .22, hairRight = faceBounds?.right ?? .78;
     const hairTop = faceBounds?.top ?? .04, hairBottom = faceBounds?.bottom ?? .42;
     const faceHeight = Math.max(.12,hairBottom-hairTop), faceWidth = Math.max(.12,hairRight-hairLeft);
     const capHair = gaussian(nx-(hairLeft+hairRight)*.5,ny-(hairTop-faceHeight*.16),faceWidth*.48,faceHeight*.22);
     const sideY = hairTop + faceHeight*.26;
     const sideHair = Math.max(gaussian(nx-(hairLeft-faceWidth*.045),ny-sideY,faceWidth*.16,faceHeight*.34),gaussian(nx-(hairRight+faceWidth*.045),ny-sideY,faceWidth*.16,faceHeight*.34));
-    motionMasks[i*2+1] = face ? Math.max(capHair*.82,sideHair) * faceBlendWeight(s.x,s.y,width,height) : 0;
-    const faceTone = Math.max(0, Math.min(1, (s.tone - .10) / .56));
-    const bodyTone = Math.max(0, Math.min(1, (s.tone - .12) / .76));
-    const bodyVisibility = .28 + Math.pow(bodyTone, 1.45) * .72;
-    opacities[i] = ambient ? .22 : face ? (.16 + Math.pow(faceTone, 1.45) * .84) * s.weight : Math.min(1, bodyVisibility + Math.max(0, .78 - s.alpha) * .14) * s.weight;
+    const headCore = faceBounds ? gaussian(nx-(hairLeft+hairRight)*.5,ny-(hairTop+hairBottom)*.5,faceWidth*.62,faceHeight*.62) : gaussian(nx-.5,ny-.23,.2,.21);
+    regions[i*2] = ambient ? 0 : headCore;
+    const hairDarkness = 1 - smoothstep01(s.tone,.34,.78);
+    motionMasks[i*2+1] = Math.max(capHair*.82,sideHair) * (.55 + hairDarkness*.45);
+    opacities[i] = ambient ? .22 : Math.min(1, (.42 + .58 * Math.sqrt(Math.max(.04, s.tone))) * (.82 + s.alpha * .18));
   }
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   geometry.setAttribute('aTarget', new THREE.BufferAttribute(targets, 3));
-  geometry.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
+  geometry.setAttribute('aColor', new THREE.BufferAttribute(colors, 4));
   geometry.setAttribute('aArc', new THREE.BufferAttribute(arcs, 3));
   geometry.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 1));
   geometry.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
-  geometry.setAttribute('aFace', new THREE.BufferAttribute(faces, 1));
-  geometry.setAttribute('aBody', new THREE.BufferAttribute(bodies, 1));
+  geometry.setAttribute('aRegion', new THREE.BufferAttribute(regions, 2));
   geometry.setAttribute('aOpacity', new THREE.BufferAttribute(opacities, 1));
   geometry.setAttribute('aOrder', new THREE.BufferAttribute(orders, 1));
-  geometry.setAttribute('aVariation', new THREE.BufferAttribute(variations, 1));
-  geometry.setAttribute('aOvershoot', new THREE.BufferAttribute(overshoots, 1));
+  geometry.setAttribute('aTiming', new THREE.BufferAttribute(timings, 2));
   geometry.setAttribute('aAmbient', new THREE.BufferAttribute(ambientFlags, 1));
   geometry.setAttribute('aMotionMask', new THREE.BufferAttribute(motionMasks, 2));
   let sampleMapUrl: string | undefined;
@@ -373,7 +350,8 @@ type PointerState = { x: number; y: number; active: boolean; mode: number; rippl
 function PortraitLayer({ portrait, layer, compact, pointer, startedAt, settings, reduced = false, debugSampleMap = false, onSampleMap }: { portrait: PortraitData; layer: PointLayer; compact: boolean; pointer: React.MutableRefObject<PointerState>; startedAt: React.MutableRefObject<number>; settings:PortraitSettings; reduced?: boolean; debugSampleMap?: boolean; onSampleMap?: (url: string, count: number) => void }) {
   const material = useRef<THREE.ShaderMaterial>(null);
   const { size, gl } = useThree();
-  const built = useMemo(() => buildLayer(portrait, size.width, size.height, compact, layer, layer === 'face' ? 223 : layer === 'ambient' ? 881 : 519, settings, debugSampleMap), [portrait, size.width, size.height, compact, layer, settings.intensity, settings.size, debugSampleMap]);
+  const atlas = useMemo(() => getAsciiAtlas(), []);
+  const built = useMemo(() => buildLayer(portrait, size.width, size.height, compact, layer, layer === 'ambient' ? 881 : 519, settings, debugSampleMap), [portrait, size.width, size.height, compact, layer, settings.intensity, settings.size, debugSampleMap]);
   const geometry = built.geometry;
   useEffect(() => () => geometry.dispose(), [geometry]);
   useEffect(() => { if (built.sampleMapUrl) onSampleMap?.(built.sampleMapUrl, built.pointCount); }, [built, onSampleMap]);
@@ -399,9 +377,9 @@ function PortraitLayer({ portrait, layer, compact, pointer, startedAt, settings,
     u.uRippleStrength.value = motionReduced ? 0 : pointer.current.rippleStrength;
     u.uMotionEnabled.value = motionReduced ? 0 : 1;
   });
-  const uniforms = useMemo(() => ({ uTime: { value: 0 }, uProgress: { value: 0 }, uPixelRatio: { value: 1 }, uBrightness:{value:1}, uSensitivity:{value:1}, uPointer: { value: new THREE.Vector2() }, uViewport:{value:new THREE.Vector2(1,1)}, uPointerActive: { value: 0 }, uPointerMode:{value:0}, uPointerRadius:{value:72}, uRippleAge:{value:20}, uRippleStrength:{value:0}, uMotionEnabled:{value:1} }), []);
-  return <points geometry={geometry} frustumCulled={false} renderOrder={layer === 'face' ? 2 : layer === 'portrait' ? 1 : 0}>
-    <shaderMaterial ref={material} vertexShader={vertexShader} fragmentShader={fragmentShader} uniforms={uniforms} transparent depthWrite={false} toneMapped={false} blending={THREE.AdditiveBlending} />
+  const uniforms = useMemo(() => ({ uTime: { value: 0 }, uProgress: { value: 0 }, uPixelRatio: { value: 1 }, uBrightness:{value:1}, uSensitivity:{value:1}, uPointer: { value: new THREE.Vector2() }, uViewport:{value:new THREE.Vector2(1,1)}, uPointerActive: { value: 0 }, uPointerMode:{value:0}, uPointerRadius:{value:72}, uRippleAge:{value:20}, uRippleStrength:{value:0}, uMotionEnabled:{value:1}, uGlyphAtlas:{value:atlas}, uGlyphCount:{value:ASCII_CHARS.length} }), [atlas]);
+  return <points geometry={geometry} frustumCulled={false} renderOrder={layer === 'portrait' ? 1 : 0}>
+    <shaderMaterial ref={material} vertexShader={vertexShader} fragmentShader={fragmentShader} uniforms={uniforms} transparent depthWrite={false} toneMapped={false} blending={THREE.NormalBlending} />
   </points>;
 }
 
@@ -411,7 +389,6 @@ function DustScene({ portrait, compact, pointer, startedAt, settings, reduced = 
   return <>
     {!bodyOnly && <PortraitLayer portrait={portrait} layer="ambient" compact={compact} pointer={pointer} startedAt={startedAt} settings={settings} reduced={reduced}/>}
     <PortraitLayer portrait={portrait} layer="portrait" compact={compact} pointer={pointer} startedAt={startedAt} settings={settings} reduced={reduced} debugSampleMap={debugSampleMap} onSampleMap={onSampleMap}/>
-    {!bodyOnly && <PortraitLayer portrait={portrait} layer="face" compact={compact} pointer={pointer} startedAt={startedAt} settings={settings} reduced={reduced}/>}
   </>;
 }
 
@@ -432,9 +409,12 @@ export default function DustPortrait({ imageUrl, className = '', reduced = false
     let cancelled = false;
     const image = new Image(); image.crossOrigin = 'anonymous';
     image.onload = () => { void readPortraitPixels(image, 1200, debugMode, 1600).then(({ pixels, canvas, bodyPixels: bodySource, bodyCanvas, faceMotion, cutoutUrl }) => {
-      const enhanced = enhanceBodyContrast(bodySource, bodyCanvas.width, bodyCanvas.height, debugBody);
+      // Build one source-derived local-contrast map across the complete subject. Face and body
+      // share this exact image processing and are rendered by the same particle layer.
+      const enhanced = enhancePortraitContrast(bodySource, bodyCanvas.width, bodyCanvas.height, debugBody);
+      const bodyStats = enhanced.stats;
       const faceStats = measureRegion(pixels, canvas.width, canvas.height, (x, y) => x >= canvas.width * .2 && x <= canvas.width * .8 && y >= canvas.height * .025 && y <= canvas.height * .44);
-      if (!cancelled) setPortrait({ pixels, width: canvas.width, height: canvas.height, bodySource, bodyWidth: bodyCanvas.width, bodyHeight: bodyCanvas.height, bodyPixels: enhanced.bodyPixels, faceMotion, faceStats, bodyStats: enhanced.stats, cutoutUrl, bodyOriginalUrl: enhanced.bodyOriginalUrl, bodyContrastUrl: enhanced.bodyContrastUrl });
+      if (!cancelled) setPortrait({ pixels, width: canvas.width, height: canvas.height, bodySource, bodyWidth: bodyCanvas.width, bodyHeight: bodyCanvas.height, bodyPixels: enhanced.bodyPixels, faceMotion, faceStats, bodyStats, cutoutUrl, bodyOriginalUrl: enhanced.bodyOriginalUrl, bodyContrastUrl: enhanced.bodyContrastUrl });
     }).catch(() => { if (!cancelled) { setProcessingError(true); onError?.(); } }); };
     image.onerror = () => { if (!cancelled) { setProcessingError(true); onError?.(); } };
     image.src = imageUrl; setPortrait(null); setProcessingError(false); startedAt.current = 0; completed.current = false;
