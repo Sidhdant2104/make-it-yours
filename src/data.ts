@@ -1,6 +1,11 @@
 export type MotionSettings = { intensity:number; size:number; speed:number; brightness:number; sensitivity:number };
 export const defaultMotion:MotionSettings={intensity:1,size:1,speed:1,brightness:1,sensitivity:1};
-export type Gift = { id:string; slug:string; recipient:string; message:string; closing?:string; note:string; theme:string; motion?:MotionSettings; photo?:string; createdAt:string };
+export type PortraitStyle = 'dust' | 'pixel' | 'typography' | 'hologram';
+export type TypographyMode = 'message' | 'name' | 'custom' | 'symbols';
+export type PortraitFidelity = 'artistic' | 'balanced' | 'ultra';
+export const defaultPortraitStyle:PortraitStyle='pixel';
+export const defaultPortraitFidelity:PortraitFidelity='ultra';
+export type Gift = { id:string; slug:string; recipient:string; message:string; closing?:string; note:string; theme:string; motion?:MotionSettings; style?:PortraitStyle; fidelity?:PortraitFidelity; typographyMode?:TypographyMode; typographyText?:string; photo?:string; createdAt:string };
 import { createClient } from '@supabase/supabase-js';
 const KEY='solenne.experiences.v1';
 const url=import.meta.env.VITE_SUPABASE_URL;const anon=import.meta.env.VITE_SUPABASE_ANON_KEY;
@@ -41,12 +46,12 @@ export async function createGift(gift:Gift){
   if(uploadError)reportSupabaseFailure('storage.objects','UPSERT',creator.id,uploadError);
   photoUrl=supabase.storage.from('experience-photos').getPublicUrl(path).data.publicUrl;
  }
- const payload={slug:gift.slug,creator_id:creator.id,recipient_name:gift.recipient,message:gift.message,template_id:'dust-portrait',theme:{accent:gift.theme,note:gift.note,closing:gift.closing},uploaded_image_url:photoUrl,animation_config:{style:'living-dust-reassembly',...(gift.motion||defaultMotion)},is_public:true};
+ const payload={slug:gift.slug,creator_id:creator.id,recipient_name:gift.recipient,message:gift.message,template_id:'dust-portrait',theme:{accent:gift.theme,note:gift.note,closing:gift.closing},uploaded_image_url:photoUrl,animation_config:{animation:'living-portrait',renderStyle:gift.style||defaultPortraitStyle,fidelity:gift.fidelity||defaultPortraitFidelity,typographyMode:gift.typographyMode||'message',typographyText:gift.typographyText||'',...(gift.motion||defaultMotion)},is_public:true};
  console.info('[Supabase] write attempt',{table:'public.experiences',operation:'INSERT',userId:creator.id,isAnonymous:creator.isAnonymous,hasSlug:Boolean(payload.slug),creatorMatchesSession:payload.creator_id===creator.id,hasPhoto: Boolean(photoUrl)});
  const {error}=await supabase.from('experiences').insert(payload);
  if(error)reportSupabaseFailure('public.experiences','INSERT',creator.id,error);
  return gift;
 }
-function fromRow(r:any):Gift{const a=r.animation_config||{};return{id:r.id,slug:r.slug,recipient:r.recipient_name,message:r.message||'',closing:r.theme?.closing||undefined,note:r.theme?.note||'Out of all the lights in the world…',theme:r.theme?.accent||'#f6c453',motion:{intensity:a.intensity||1,size:a.size||1,speed:a.speed||1,brightness:a.brightness||1,sensitivity:a.sensitivity||1},photo:r.uploaded_image_url,createdAt:r.created_at};}
+function fromRow(r:any):Gift{const a=r.animation_config||{};const style=a.renderStyle==='dust'||a.renderStyle==='typography'||a.renderStyle==='hologram'?a.renderStyle:defaultPortraitStyle;const fidelity=a.fidelity==='artistic'||a.fidelity==='balanced'?a.fidelity:defaultPortraitFidelity;const typographyMode=a.typographyMode==='name'||a.typographyMode==='custom'||a.typographyMode==='symbols'?a.typographyMode:'message';return{id:r.id,slug:r.slug,recipient:r.recipient_name,message:r.message||'',closing:r.theme?.closing||undefined,note:r.theme?.note||'Out of all the lights in the world…',theme:r.theme?.accent||'#f6c453',style,fidelity,typographyMode,typographyText:typeof a.typographyText==='string'?a.typographyText:'',motion:{intensity:a.intensity||1,size:a.size||1,speed:a.speed||1,brightness:a.brightness||1,sensitivity:a.sensitivity||1},photo:r.uploaded_image_url,createdAt:r.created_at};}
 export async function findGift(slug:string){if(!supabase)return getGift(slug);const {data,error}=await supabase.rpc('get_public_experience',{p_slug:slug});if(error)throw error;const row=Array.isArray(data)?data[0]:data;return row?fromRow(row):undefined;}
 export async function listGifts(){if(!supabase)return readGifts();const creator=await ownerContext();const {data,error}=await supabase.from('experiences').select('*').eq('creator_id',creator.id).order('created_at',{ascending:false});if(error)throw error;return(data||[]).map(fromRow);}
