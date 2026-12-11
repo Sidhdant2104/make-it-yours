@@ -29,7 +29,7 @@ test('self-hosted MediaPipe WASM files exist in public/mediapipe/wasm', () => {
 });
 
 test('database schema and migration enforce RLS, private storage, triggers, quotas, and CHECK constraints', () => {
-  for (const sqlPath of ['supabase/schema.sql', 'supabase/migrations/20261211_security_hardening_and_ads.sql']) {
+  for (const sqlPath of ['supabase/schema.sql', 'supabase/migrations/20261211155137_security_hardening_and_ads.sql']) {
     const sql = readRel(sqlPath);
     assert.match(sql, /alter table public\.experiences enable row level security/i);
     assert.match(sql, /alter table public\.reward_transactions enable row level security/i);

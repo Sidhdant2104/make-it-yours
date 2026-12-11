@@ -18,7 +18,7 @@ Solenne fails closed when Supabase is not configured. Creators must sign in with
 1. Create a Supabase project.
 2. Under **Authentication → Providers**, disable anonymous sign-ins and enable **Email** (and optionally **Google OAuth** with your Google Client ID/Secret and redirect URL `https://<your-domain>/create`).
 3. Under **Authentication → Protection**, enable **Cloudflare Turnstile CAPTCHA** and set `VITE_TURNSTILE_SITE_KEY` in `.env.local` / Vercel.
-4. Run [`supabase/schema.sql`](supabase/schema.sql) (or [`supabase/migrations/20261211_security_hardening_and_ads.sql`](supabase/migrations/20261211_security_hardening_and_ads.sql) for existing deployments) in the Supabase SQL Editor.
+4. Run [`supabase/schema.sql`](supabase/schema.sql) (or [`supabase/migrations/20261211155137_security_hardening_and_ads.sql`](supabase/migrations/20261211155137_security_hardening_and_ads.sql) for existing deployments) in the Supabase SQL Editor.
 
 ### 2. Deploy Supabase Edge Functions & Secrets
 
