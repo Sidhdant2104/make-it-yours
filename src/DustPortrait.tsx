@@ -218,11 +218,14 @@ uniform vec2 u_cursor;
 uniform float u_presence;
 uniform float u_pressMode;
 uniform vec2 u_lean;
+uniform vec4 u_tap;      // x, y, radius, strength
 uniform vec4 u_wake[${WAKE_COUNT}];
 
 varying float v_alpha;
 varying float v_tone;
 varying float v_glyph;
+varying float v_faceLift;
+varying float v_glow;
 
 float smooth01(float a, float b, float x) {
   float n = clamp((x - a) / (b - a), 0.0, 1.0);
@@ -265,18 +268,21 @@ void main() {
     float heightFactor = clamp(1.15 - (a_target.y / max(1.0, u_resolution.y)) * 0.7, 0.35, 1.15);
     pos += u_lean * heightFactor * liveFactor;
 
-    // Smooth coherent scroll expansion without noisy per-cell gaps
+    // Smooth coherent scroll expansion with layered depth & preserved facial clarity
     if (u_scroll > 0.0005) {
       vec2 deltaC = a_target - u_center;
-      float layerDepth = mix(0.65, 0.92, a_flags.z) * (1.0 - a_flags.x * 0.45);
-      pos.x += deltaC.x * u_scroll * 0.16 * layerDepth;
-      pos.y += deltaC.y * u_scroll * 0.12 * layerDepth;
+      float layerDepth = mix(1.18, 0.34, a_flags.x) * mix(0.88, 1.24, a_flags.z);
+      float driftAngle = seed * 6.28318 + u_scroll * 2.4;
+      float outerFloat = (1.0 - a_flags.x * 0.85) * smooth01(0.02, 1.0, u_scroll);
+      pos.x += deltaC.x * u_scroll * 0.22 * layerDepth + cos(driftAngle) * outerFloat * 5.2;
+      pos.y += deltaC.y * u_scroll * 0.16 * layerDepth - u_scroll * 14.0 * (layerDepth - 0.52) + sin(driftAngle * 1.15) * outerFloat * 4.2;
     }
 
     // Continuous, singularity-free Gaussian force field + coherent wake flow.
     // Smooth transitions across face/hair/body weights keep adjacent pixels locked together.
     float regionDamp = mix(1.0, 0.48, a_flags.x);
     vec2 totalDisp = vec2(0.0);
+    float fieldGlow = 0.0;
 
     if (u_presence > 0.001) {
       vec2 d = pos - u_cursor;
@@ -286,10 +292,23 @@ void main() {
       float signDir = u_pressMode > 0.5 ? -1.0 : 1.0;
 
       // Singularity-free gentle ripple: vanishes smoothly to 0 at cursor center so no hole opens
-      vec2 ripple = (d / sigma) * g * 8.2 * signDir;
+      vec2 ripple = (d / sigma) * g * 8.6 * signDir;
       // Coherent wave crest perpendicular + subtle upward lift
-      vec2 swirl = vec2(-d.y, d.x) / sigma * g * 2.2;
+      vec2 swirl = vec2(-d.y, d.x) / sigma * g * 2.4;
       totalDisp += (ripple + swirl) * u_presence;
+      fieldGlow = max(fieldGlow, g * u_presence * 0.65);
+    }
+
+    if (u_tap.w > 0.002) {
+      vec2 td = pos - u_tap.xy;
+      float tdist = length(td) + 0.001;
+      float ringDelta = tdist - u_tap.z;
+      float ringBand = 46.0;
+      float ringEnv = exp(-(ringDelta * ringDelta) / (2.0 * ringBand * ringBand)) * u_tap.w;
+      vec2 radialDir = td / tdist;
+      vec2 tangentDir = vec2(-radialDir.y, radialDir.x);
+      totalDisp += (radialDir * 7.5 + tangentDir * 1.6) * ringEnv;
+      fieldGlow = max(fieldGlow, ringEnv * 0.9);
     }
 
     for (int i = 0; i < ${WAKE_COUNT}; i++) {
@@ -307,26 +326,31 @@ void main() {
     }
 
     // Smooth displacement threshold prevents stretching or detaching any silhouette region
-    float maxDisp = mix(10.5, 5.2, a_flags.x);
+    float maxDisp = mix(11.0, 5.4, a_flags.x);
     vec2 dampedDisp = totalDisp * regionDamp;
     float dispLen = length(dampedDisp);
     if (dispLen > maxDisp) {
       dampedDisp *= maxDisp / dispLen;
     }
     pos += dampedDisp * liveFactor;
+    v_glow = fieldGlow * liveFactor;
+  } else {
+    v_glow = 0.0;
   }
 
-  float shimmer = u_motionOff > 0.5 ? 1.0 : (0.93 + 0.07 * sin(u_time * 1.65 + seed * 28.0));
-  float scrollFade = mix(1.0, 1.0 - u_scroll * 0.16, a_flags.z);
+  float shimmer = u_motionOff > 0.5 ? 1.0 : (0.94 + 0.06 * sin(u_time * 1.65 + seed * 28.0));
+  float scrollFade = mix(1.0, 1.0 - u_scroll * 0.08, a_flags.z) * (1.0 + u_scroll * 0.06 * a_flags.x);
   float reveal = mix(settle, 1.0, settled);
+  float faceAlphaLift = a_flags.x * 0.09 + a_flags.w * 0.08;
 
-  v_alpha = travel > 0.0 ? clamp(baseAlpha * shimmer * reveal * scrollFade, 0.0, 1.0) : 0.0;
+  v_alpha = travel > 0.0 ? clamp((baseAlpha + faceAlphaLift) * shimmer * reveal * scrollFade, 0.0, 1.0) : 0.0;
   v_tone = tone;
   v_glyph = a_glyph;
+  v_faceLift = clamp(a_flags.x * 0.7 + a_flags.w * 0.5, 0.0, 1.0);
 
   vec2 clip = (pos / u_resolution) * 2.0 - 1.0;
   gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
-  gl_PointSize = u_pointSize;
+  gl_PointSize = u_pointSize * (1.0 + u_scroll * 0.09);
 }
 `;
 
@@ -337,6 +361,8 @@ uniform vec2 u_atlasGrid;
 varying float v_alpha;
 varying float v_tone;
 varying float v_glyph;
+varying float v_faceLift;
+varying float v_glow;
 
 void main() {
   if (v_alpha <= 0.004) discard;
@@ -346,8 +372,9 @@ void main() {
   float glyphAlpha = texture2D(u_atlas, uv).a;
   float outAlpha = glyphAlpha * v_alpha;
   if (outAlpha <= 0.004) discard;
-  float luma = 0.45 + 0.55 * pow(v_tone, 0.72);
-  gl_FragColor = vec4(vec3(luma), outAlpha);
+  float luma = clamp(0.50 + 0.50 * pow(v_tone, 0.68) + v_faceLift * 0.07 + v_glow * 0.08, 0.0, 1.0);
+  vec3 warmTint = mix(vec3(1.0), vec3(1.0, 0.96, 0.87), clamp(v_glow * 0.75 + v_tone * 0.14, 0.0, 0.45));
+  gl_FragColor = vec4(warmTint * luma, outAlpha);
 }
 `;
 
@@ -516,6 +543,13 @@ export default function DustPortrait({
     let leanY = 0;
     let leanVx = 0;
     let leanVy = 0;
+    let tapX = 0;
+    let tapY = 0;
+    let tapRadius = 0;
+    let tapStrength = 0;
+    let downX = 0;
+    let downY = 0;
+    let downInside = false;
     let lastWakeX = -9999;
     let lastWakeY = -9999;
     let wakeCursor = 0;
@@ -530,24 +564,70 @@ export default function DustPortrait({
     let dpr = 1;
     let staticRendered = false;
 
+    const triggerTap = (x: number, y: number) => {
+      tapX = x;
+      tapY = y;
+      tapRadius = 6;
+      tapStrength = 1;
+    };
+
     const trackWindowPointer = interactive ?? (!compact && !reduced);
+    const updateFromClient = (clientX: number, clientY: number) => {
+      const rect = canvas.getBoundingClientRect();
+      const inside =
+        clientX >= rect.left - 48 &&
+        clientX <= rect.right + 48 &&
+        clientY >= rect.top - 48 &&
+        clientY <= rect.bottom + 48;
+      pointer.current.x = clientX - rect.left;
+      pointer.current.y = clientY - rect.top;
+      pointer.current.active = inside;
+      return { x: pointer.current.x, y: pointer.current.y, inside };
+    };
     const onWindowPointerMove = (e: PointerEvent) => {
       if (!trackWindowPointer) return;
-      const rect = canvas.getBoundingClientRect();
-      pointer.current.x = e.clientX - rect.left;
-      pointer.current.y = e.clientY - rect.top;
-      pointer.current.active =
-        e.clientX >= rect.left - 48 &&
-        e.clientX <= rect.right + 48 &&
-        e.clientY >= rect.top - 48 &&
-        e.clientY <= rect.bottom + 48;
+      updateFromClient(e.clientX, e.clientY);
+    };
+    const onWindowPointerDown = (e: PointerEvent) => {
+      if (!trackWindowPointer) return;
+      if (e.target instanceof Element && e.target.closest('button, a, input, textarea, label, select')) return;
+      const hit = updateFromClient(e.clientX, e.clientY);
+      downX = e.clientX;
+      downY = e.clientY;
+      downInside = hit.inside;
+      if (hit.inside && e.pointerType === 'mouse') {
+        pointer.current.mode = 1;
+        triggerTap(hit.x, hit.y);
+      }
+    };
+    const onWindowPointerUp = (e: PointerEvent) => {
+      if (!trackWindowPointer) return;
+      pointer.current.mode = 0;
+      if (downInside && e.pointerType !== 'mouse') {
+        const moved = Math.hypot(e.clientX - downX, e.clientY - downY);
+        if (moved < 14) {
+          const hit = updateFromClient(e.clientX, e.clientY);
+          triggerTap(hit.x, hit.y);
+        }
+        pointer.current.active = false;
+      }
+      downInside = false;
+    };
+    const onWindowPointerCancel = () => {
+      pointer.current.mode = 0;
+      pointer.current.active = false;
+      downInside = false;
     };
     const onWindowPointerLeave = () => {
       pointer.current.active = false;
       pointer.current.mode = 0;
+      downInside = false;
     };
     if (trackWindowPointer) {
       window.addEventListener('pointermove', onWindowPointerMove, { passive: true });
+      window.addEventListener('pointerdown', onWindowPointerDown, { passive: true });
+      window.addEventListener('pointerup', onWindowPointerUp, { passive: true });
+      window.addEventListener('pointercancel', onWindowPointerCancel, { passive: true });
       window.addEventListener('pointerleave', onWindowPointerLeave);
     }
 
@@ -561,7 +641,7 @@ export default function DustPortrait({
       cssWidth = nextWidth;
       cssHeight = nextHeight;
       centerX = cssWidth * 0.5;
-      centerY = cssHeight * 0.46;
+      centerY = cssHeight * 0.5;
       if (!pointer.current.active) {
         cursorX = centerX;
         cursorY = centerY;
@@ -705,6 +785,12 @@ export default function DustPortrait({
       leanVy += ((targetLeanY - leanY) * leanStiff - leanVy * leanDamp) * dt;
       leanX += leanVx * dt;
       leanY += leanVy * dt;
+
+      if (tapStrength > 0.001) {
+        tapRadius += dt * 210;
+        tapStrength *= Math.exp(-dt * 2.5);
+        if (tapStrength < 0.002) tapStrength = 0;
+      }
     };
 
     const renderWebGL = (elapsed: number, motionOff: boolean) => {
@@ -768,6 +854,7 @@ export default function DustPortrait({
       gl.uniform1f(gl.getUniformLocation(pProg, 'u_presence'), cursorPresence);
       gl.uniform1f(gl.getUniformLocation(pProg, 'u_pressMode'), pointer.current.mode === 1 ? 1 : 0);
       gl.uniform2f(gl.getUniformLocation(pProg, 'u_lean'), leanX, leanY);
+      gl.uniform4f(gl.getUniformLocation(pProg, 'u_tap'), tapX, tapY, tapRadius, tapStrength);
       gl.uniform4fv(gl.getUniformLocation(pProg, 'u_wake[0]'), wakeUniform);
 
       gl.drawArrays(gl.POINTS, 0, cellCount);
@@ -784,27 +871,109 @@ export default function DustPortrait({
       ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx2d.fillStyle = '#000';
       ctx2d.fillRect(0, 0, cssWidth, cssHeight);
+
+      const progress = clamp(elapsed / ASSEMBLY_TOTAL_SECONDS);
+      const openingGlow = motionOff ? 0.025 : (1 - smooth(0.45, 0.95, progress)) * 0.13 + 0.03;
+      const minDim = Math.min(cssWidth, cssHeight);
+      const coreGrad = ctx2d.createRadialGradient(centerX, centerY, 4, centerX, centerY, Math.max(12, minDim * 0.48));
+      coreGrad.addColorStop(0, `rgba(246, 196, 83, ${openingGlow})`);
+      coreGrad.addColorStop(1, 'rgba(246, 196, 83, 0)');
+      ctx2d.fillStyle = coreGrad;
+      ctx2d.fillRect(0, 0, cssWidth, cssHeight);
+
+      if (!motionOff && cursorPresence > 0.01) {
+        const cursorGrad = ctx2d.createRadialGradient(cursorX, cursorY, 2, cursorX, cursorY, 140);
+        cursorGrad.addColorStop(0, `rgba(246, 196, 83, ${0.15 * cursorPresence})`);
+        cursorGrad.addColorStop(1, 'rgba(246, 196, 83, 0)');
+        ctx2d.fillStyle = cursorGrad;
+        ctx2d.fillRect(0, 0, cssWidth, cssHeight);
+      }
+
       const { cells, rowHeight: cellH } = frameData;
       const settled = elapsed >= ASSEMBLY_TOTAL_SECONDS;
-      const spriteSize = Math.max(3, cellH * 1.42);
+      const liveFactor = motionOff ? 0 : Math.max(settled ? 1 : 0, smooth(0.72, 0.92, progress));
+      const spriteSize = Math.max(3, cellH * 1.42 * (1 + smoothScroll * 0.09));
       const half = spriteSize * 0.5;
+      const outerFloat = !motionOff && smoothScroll > 0.02 ? smooth(0.02, 1, smoothScroll) : 0;
 
       for (const cell of cells) {
         let reveal = 1;
         let x = cell.x;
         let y = cell.y;
-        if (!settled) {
+        if (!settled && !motionOff) {
           const travel = clamp((elapsed - cell.arrival * FLIGHT_SECONDS) / 0.78);
           if (travel <= 0) continue;
           const settle = smooth(0, 1, travel);
           const flight = 1 - settle;
-          x += (cell.startX - cell.x) * flight;
+          x += (cell.startX - cell.x) * flight * (0.72 + 0.18 * Math.sin(elapsed * 1.8 + cell.seed * 9));
           y += (cell.startY - cell.y) * flight;
           reveal = settle;
         }
+
+        if (liveFactor > 0.001) {
+          const breathing = cell.body * Math.sin(elapsed * 0.85) * 0.52;
+          const hairWave =
+            cell.hair *
+            (Math.sin(elapsed * 0.78 + cell.y * 0.024 + cell.x * 0.012) * 0.95 +
+              Math.sin(elapsed * 0.34 + cell.x * 0.016) * 0.4);
+          const heightFactor = clamp(1.15 - (cell.y / Math.max(1, cssHeight)) * 0.7, 0.35, 1.15);
+          x += (breathing + hairWave + gazeX * 1.45 * cell.iris + leanX * heightFactor) * liveFactor;
+          y += (cell.body * Math.cos(elapsed * 0.65) * 0.24 + gazeY * 0.85 * cell.iris + leanY * heightFactor) * liveFactor;
+
+          if (smoothScroll > 0.0005) {
+            const dxC = cell.x - centerX;
+            const dyC = cell.y - centerY;
+            const layerDepth = (1.18 + (0.34 - 1.18) * cell.face) * (0.88 + (1.24 - 0.88) * cell.body);
+            const driftAngle = cell.seed * 6.28318 + smoothScroll * 2.4;
+            const faceShield = 1 - cell.face * 0.85;
+            x += dxC * smoothScroll * 0.22 * layerDepth + Math.cos(driftAngle) * outerFloat * faceShield * 5.2;
+            y += dyC * smoothScroll * 0.16 * layerDepth - smoothScroll * 14 * (layerDepth - 0.52) + Math.sin(driftAngle * 1.15) * outerFloat * faceShield * 4.2;
+          }
+
+          let dispX = 0;
+          let dispY = 0;
+          if (cursorPresence > 0.001) {
+            const dx = x - cursorX;
+            const dy = y - cursorY;
+            const dist2 = dx * dx + dy * dy;
+            const sigma = 88;
+            if (dist2 < sigma * sigma * 6) {
+              const g = Math.exp(-dist2 / (2 * sigma * sigma)) * cursorPresence;
+              const signDir = pointer.current.mode === 1 ? -1 : 1;
+              dispX += (dx / sigma) * g * 8.6 * signDir + (-dy / sigma) * g * 2.4;
+              dispY += (dy / sigma) * g * 8.6 * signDir + (dx / sigma) * g * 2.4;
+            }
+          }
+          if (tapStrength > 0.002) {
+            const tx = x - tapX;
+            const ty = y - tapY;
+            const td = Math.hypot(tx, ty) + 0.001;
+            const ringDelta = td - tapRadius;
+            if (Math.abs(ringDelta) < 120) {
+              const ringEnv = Math.exp(-(ringDelta * ringDelta) / (2 * 46 * 46)) * tapStrength;
+              dispX += (tx / td) * 7.5 * ringEnv;
+              dispY += (ty / td) * 7.5 * ringEnv;
+            }
+          }
+          const regionDamp = 1 - cell.face * 0.52;
+          const maxDisp = 11 - cell.face * 5.6;
+          dispX *= regionDamp;
+          dispY *= regionDamp;
+          const dLen = Math.hypot(dispX, dispY);
+          if (dLen > maxDisp) {
+            dispX *= maxDisp / dLen;
+            dispY *= maxDisp / dLen;
+          }
+          x += dispX * liveFactor;
+          y += dispY * liveFactor;
+        }
+
+        const shimmer = motionOff ? 1 : 0.94 + 0.06 * Math.sin(elapsed * 1.65 + cell.seed * 28);
+        const scrollFade = (1 - smoothScroll * 0.08 * cell.body) * (1 + smoothScroll * 0.06 * cell.face);
+        const faceAlphaLift = cell.face * 0.09 + cell.iris * 0.08;
         const col = cell.glyph % atlas.cols;
         const row = Math.floor(cell.glyph / atlas.cols);
-        ctx2d.globalAlpha = clamp(cell.alpha * reveal * (0.45 + 0.55 * Math.pow(cell.tone, 0.72)));
+        ctx2d.globalAlpha = clamp((cell.alpha + faceAlphaLift) * shimmer * reveal * scrollFade * (0.5 + 0.5 * Math.pow(cell.tone, 0.68)));
         ctx2d.drawImage(
           atlas.canvas,
           col * atlas.cellSize,
@@ -846,6 +1015,9 @@ export default function DustPortrait({
       observer.disconnect();
       if (trackWindowPointer) {
         window.removeEventListener('pointermove', onWindowPointerMove);
+        window.removeEventListener('pointerdown', onWindowPointerDown);
+        window.removeEventListener('pointerup', onWindowPointerUp);
+        window.removeEventListener('pointercancel', onWindowPointerCancel);
         window.removeEventListener('pointerleave', onWindowPointerLeave);
       }
       if (gl) {
@@ -871,8 +1043,9 @@ export default function DustPortrait({
   const press = useCallback(
     (event: React.PointerEvent<HTMLCanvasElement>) => {
       updatePointer(event);
-      pointer.current.mode = 1;
-      event.currentTarget.setPointerCapture?.(event.pointerId);
+      if (event.pointerType === 'mouse') {
+        pointer.current.mode = 1;
+      }
     },
     [updatePointer],
   );
@@ -881,9 +1054,10 @@ export default function DustPortrait({
     if (event.pointerType !== 'mouse') pointer.current.active = false;
   }, []);
   const leave = useCallback(() => {
+    if (interactive ?? (!compact && !reduced)) return;
     pointer.current.active = false;
     pointer.current.mode = 0;
-  }, []);
+  }, [interactive, compact, reduced]);
 
   return (
     <div ref={host} className={`dust-portrait ${className}`} aria-label="Interactive animated portrait">
@@ -895,6 +1069,7 @@ export default function DustPortrait({
         onPointerMove={updatePointer}
         onPointerDown={press}
         onPointerUp={release}
+        onPointerCancel={release}
         onPointerLeave={leave}
       />
     </div>

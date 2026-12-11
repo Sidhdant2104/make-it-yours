@@ -42,6 +42,11 @@ type FlowerSpring = {
   spreadVel: number;
   tilt: number;
   tiltVel: number;
+  pulse: number;
+  pulseVel: number;
+  sway: number;
+  swayVel: number;
+  hoverGlow: number;
 };
 
 type StemCell = {
@@ -836,30 +841,103 @@ export default function BloomingFlowers({
     let pointerActive = false;
     let pointerX = -10000;
     let pointerY = -10000;
+    let pointerDownX = 0;
+    let pointerDownY = 0;
+    let pointerDownOnFlower = false;
+    let lastTips: { x: number; y: number }[] = [];
     let staticRendered = false;
     const startTime = performance.now();
 
     const prefersReduced = () => reduced || (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false);
 
+    const triggerFlowerBloom = (localX: number, localY: number) => {
+      if (!botany || !active || prefersReduced()) return;
+      const hitResults = botany.stems.map((stem, idx) => {
+        const tip = lastTips[idx] || stem.p3;
+        const dx = tip.x - localX;
+        const dy = tip.y - localY;
+        const dist = Math.hypot(dx, dy);
+        const reach = Math.max(66, stem.blossom.size * 72);
+        return { stem, idx, tip, dx, dy, dist, hit: dist <= reach };
+      });
+      const anyDirectHit = hitResults.some(item => item.hit);
+      if (!anyDirectHit) return;
+
+      for (const item of hitResults) {
+        const sp = springs[item.idx];
+        if (!sp) continue;
+        if (item.hit) {
+          const proximity = 1 - item.dist / Math.max(66, item.stem.blossom.size * 72);
+          const dirX = item.dx / (item.dist || 1);
+          sp.pulseVel += 5.4 + proximity * 2.4;
+          sp.spreadVel += 2.8 + proximity * 1.4;
+          sp.swayVel += (dirX !== 0 ? dirX : item.stem.side === 'left' ? -1 : 1) * (2.6 + proximity * 1.4);
+          sp.vy -= 26 + proximity * 14;
+          sp.vx += dirX * 18;
+          sp.hoverGlow = Math.max(sp.hoverGlow, 0.95);
+        } else if (hitResults.some(h => h.hit && h.stem.side === item.stem.side)) {
+          // Gentle sympathetic breeze across companion blossoms on the same side
+          const sideSign = item.stem.side === 'left' ? -1 : 1;
+          sp.pulseVel += 2.1;
+          sp.swayVel += sideSign * 1.15;
+          sp.hoverGlow = Math.max(sp.hoverGlow, 0.45);
+        }
+      }
+    };
+
     const trackWindowPointer = interactive ?? (!compact && !reduced);
-    const onWindowPointerMove = (e: PointerEvent) => {
-      if (!trackWindowPointer) return;
+    const updateLocalPointer = (clientX: number, clientY: number) => {
       const rect = host.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
-      if (x >= 0 && x <= rect.width && y >= 0 && y <= rect.height) {
+      const x = clientX - rect.left;
+      const y = clientY - rect.top;
+      const inside = x >= 0 && x <= rect.width && y >= 0 && y <= rect.height;
+      if (inside) {
         pointerX = x;
         pointerY = y;
-        pointerActive = true;
-      } else {
+      }
+      pointerActive = inside;
+      return { x, y, inside };
+    };
+    const onWindowPointerMove = (e: PointerEvent) => {
+      if (!trackWindowPointer) return;
+      updateLocalPointer(e.clientX, e.clientY);
+    };
+    const onWindowPointerDown = (e: PointerEvent) => {
+      if (!trackWindowPointer) return;
+      if (e.target instanceof Element && e.target.closest('button, a, input, textarea, label, select')) return;
+      const loc = updateLocalPointer(e.clientX, e.clientY);
+      pointerDownX = e.clientX;
+      pointerDownY = e.clientY;
+      pointerDownOnFlower = loc.inside;
+      if (loc.inside && e.pointerType === 'mouse') {
+        triggerFlowerBloom(loc.x, loc.y);
+      }
+    };
+    const onWindowPointerUp = (e: PointerEvent) => {
+      if (!trackWindowPointer) return;
+      if (pointerDownOnFlower && e.pointerType !== 'mouse') {
+        const moved = Math.hypot(e.clientX - pointerDownX, e.clientY - pointerDownY);
+        if (moved < 14) {
+          const loc = updateLocalPointer(e.clientX, e.clientY);
+          triggerFlowerBloom(loc.x, loc.y);
+        }
         pointerActive = false;
       }
+      pointerDownOnFlower = false;
+    };
+    const onWindowPointerCancel = () => {
+      pointerActive = false;
+      pointerDownOnFlower = false;
     };
     const onWindowPointerLeave = () => {
       pointerActive = false;
+      pointerDownOnFlower = false;
     };
     if (trackWindowPointer) {
       window.addEventListener('pointermove', onWindowPointerMove, { passive: true });
+      window.addEventListener('pointerdown', onWindowPointerDown, { passive: true });
+      window.addEventListener('pointerup', onWindowPointerUp, { passive: true });
+      window.addEventListener('pointercancel', onWindowPointerCancel, { passive: true });
       window.addEventListener('pointerleave', onWindowPointerLeave);
     }
 
@@ -879,7 +957,22 @@ export default function BloomingFlowers({
       canvas.style.height = `${height}px`;
 
       botany = precomputeBotany(width, height, compact, staggerOffset);
-      springs = botany.stems.map(() => ({ x: 0, y: 0, vx: 0, vy: 0, spread: 0, spreadVel: 0, tilt: 0, tiltVel: 0 }));
+      springs = botany.stems.map(() => ({
+        x: 0,
+        y: 0,
+        vx: 0,
+        vy: 0,
+        spread: 0,
+        spreadVel: 0,
+        tilt: 0,
+        tiltVel: 0,
+        pulse: 0,
+        pulseVel: 0,
+        sway: 0,
+        swayVel: 0,
+        hoverGlow: 0,
+      }));
+      lastTips = botany.stems.map(s => ({ ...s.p3 }));
 
       const count = compact ? 10 : 18;
       particles = Array.from({ length: count }, (_, idx) => ({
@@ -1007,8 +1100,9 @@ export default function BloomingFlowers({
         // Cursor approach force on this specific flower head
         let targetPushX = 0;
         let targetPushY = 0;
-        let targetSpread = smoothScroll * 0.32;
+        let targetSpread = smoothScroll * 0.36;
         let targetTilt = 0;
+        let targetGlow = 0;
 
         if (!motionOff && cursorPresence > 0.01) {
           const restTipX = stem.p3.x + sway * 10 + scrollArch;
@@ -1016,20 +1110,21 @@ export default function BloomingFlowers({
           const dx = restTipX - cursorX;
           const dy = restTipY - cursorY;
           const dist = Math.hypot(dx, dy);
-          const reach = Math.max(150, width * 0.24);
+          const reach = Math.max(175, width * 0.27);
           if (dist < reach) {
             const prox = 1 - smooth(12, reach, dist);
             const easedProx = prox * prox * cursorPresence;
             const nx = dx / (dist || 1);
             const ny = dy / (dist || 1);
-            targetPushX = nx * easedProx * 12;
-            targetPushY = ny * easedProx * 7.5;
-            targetSpread += easedProx * 0.28;
-            targetTilt = clamp(nx * easedProx * 0.16, -0.18, 0.18);
+            targetPushX = nx * easedProx * 14;
+            targetPushY = ny * easedProx * 8.5;
+            targetSpread += easedProx * 0.34;
+            targetTilt = clamp(nx * easedProx * 0.19, -0.21, 0.21);
+            targetGlow = easedProx;
           }
         }
 
-        // Critically/lightly damped spring integration (smooth bend & gentle natural return)
+        // Critically/lightly damped spring integration (smooth bend, click bloom pulse, & gentle return)
         const k = 72;
         const d = 11.5;
         sp.vx += ((targetPushX - sp.x) * k - sp.vx * d) * dt;
@@ -1043,16 +1138,34 @@ export default function BloomingFlowers({
         sp.tiltVel += ((targetTilt - sp.tilt) * 68 - sp.tiltVel * 11.5) * dt;
         sp.tilt += sp.tiltVel * dt;
 
+        sp.pulseVel += (-sp.pulse * 34 - sp.pulseVel * 5.8) * dt;
+        sp.pulse = clamp(sp.pulse + sp.pulseVel * dt, -0.35, 1.35);
+
+        sp.swayVel += (-sp.sway * 28 - sp.swayVel * 4.6) * dt;
+        sp.sway = clamp(sp.sway + sp.swayVel * dt, -1.2, 1.2);
+
+        sp.hoverGlow += (targetGlow - sp.hoverGlow) * (1 - Math.exp(-dt * (targetGlow > sp.hoverGlow ? 10 : 3.2)));
+
+        const liveSway = sway + sp.sway * 0.85;
         const p0 = stem.p0;
-        const p1 = { x: stem.p1.x + sway * 3.4 + scrollArch * 0.28 + sp.x * 0.25, y: stem.p1.y };
-        const p2 = { x: stem.p2.x + sway * 7.2 + scrollArch * 0.65 + sp.x * 0.62, y: stem.p2.y + sp.y * 0.38 };
-        const p3 = { x: stem.p3.x + sway * 10.5 + scrollArch + sp.x, y: stem.p3.y + swayY - smoothScroll * 9 + sp.y * 0.72 };
+        const p1 = { x: stem.p1.x + liveSway * 3.4 + scrollArch * 0.28 + sp.x * 0.25, y: stem.p1.y };
+        const p2 = { x: stem.p2.x + liveSway * 7.2 + scrollArch * 0.65 + sp.x * 0.62, y: stem.p2.y + sp.y * 0.38 };
+        const p3 = { x: stem.p3.x + liveSway * 10.5 + scrollArch + sp.x, y: stem.p3.y + swayY - smoothScroll * 9 + sp.y * 0.72 };
 
         const tip = grow > 0.01 ? cubicBezier(p0, p1, p2, p3, grow) : p0;
         const tangent = grow > 0.01 ? cubicTangent(p0, p1, p2, p3, grow) : { x: 0, y: -1 };
         const tipAngle = Math.atan2(tangent.y, tangent.x) + Math.PI * 0.5;
+        lastTips[idx] = tip;
 
-        return { stem, grow, sway, sp, p0, p1, p2, p3, tip, tipAngle };
+        const coronaGlow = clamp(sp.hoverGlow * 0.32 + Math.max(0, sp.pulse) * 0.38, 0, 0.55);
+        if (coronaGlow > 0.01 && grow > 0.25) {
+          const haloRadius = Math.max(36, stem.blossom.size * 68);
+          ctx.globalAlpha = coronaGlow * grow;
+          ctx.drawImage(moteSprite, tip.x - haloRadius, tip.y - haloRadius, haloRadius * 2, haloRadius * 2);
+          ctx.globalAlpha = 1;
+        }
+
+        return { stem, grow, sway: liveSway, sp, p0, p1, p2, p3, tip, tipAngle };
       });
 
       const applyCursorCellRepel = (x: number, y: number, strength = 6.5): [number, number] => {
@@ -1150,17 +1263,18 @@ export default function BloomingFlowers({
         const open = easeOutCubic(petalRaw);
 
         const blossomRot = sf.tipAngle + sf.stem.blossom.baseTilt + sf.sway * 0.1 + sf.sp.tilt;
-        const spreadBoost = c.isBudCup ? (c.petalIdx === 1 ? 0 : Math.sign(c.targetAngle) * sf.sp.spread * 0.45) : 0;
+        const activeSpread = sf.sp.spread + Math.max(0, sf.sp.pulse) * 0.42;
+        const spreadBoost = c.isBudCup ? (c.petalIdx === 1 ? 0 : Math.sign(c.targetAngle) * activeSpread * 0.45) : Math.sin(c.targetAngle) * activeSpread * 0.14;
         const unfoldAngle = c.targetAngle * (c.isBudCup ? open : 0.22 + 0.78 * open) + spreadBoost;
-        const microSway = motionOff ? 0 : Math.sin(elapsed * 0.88 + c.petalIdx * 1.5 + sf.sway) * 0.032 * open;
+        const microSway = motionOff ? 0 : Math.sin(elapsed * 0.88 + c.petalIdx * 1.5 + sf.sway) * (0.032 + Math.max(0, sf.sp.pulse) * 0.045) * open;
         const totalRot = blossomRot + unfoldAngle + microSway;
         const cosA = Math.cos(totalRot);
         const sinA = Math.sin(totalRot);
 
-        const sizeScale = 1 + sf.sp.spread * 0.14;
+        const sizeScale = 1 + activeSpread * 0.14 + sf.sp.pulse * 0.09;
         const scaleX = (0.36 + 0.64 * open) * sizeScale;
         const scaleY = (0.42 + 0.58 * open) * sizeScale;
-        const gapShift = (c.gap + sf.sp.spread * 7 * sf.stem.blossom.size) * open;
+        const gapShift = (c.gap + activeSpread * 7 * sf.stem.blossom.size) * open;
 
         const px = c.lx * scaleX;
         const py = c.ly * scaleY - gapShift;
@@ -1171,7 +1285,8 @@ export default function BloomingFlowers({
         [x, y] = applyCursorCellRepel(x, y, 7.2);
 
         const shimmer = motionOff ? 1 : 0.91 + 0.09 * Math.sin(elapsed * 1.65 + c.seed * 24);
-        drawSprite(creamAtlas, c.glyph, x, y, spriteSize, c.alpha * shimmer * open * (0.32 + 0.68 * open));
+        const glowLift = 1 + sf.sp.hoverGlow * 0.14 + Math.max(0, sf.sp.pulse) * 0.18;
+        drawSprite(creamAtlas, c.glyph, x, y, spriteSize, clamp(c.alpha * glowLift) * shimmer * open * (0.32 + 0.68 * open));
       }
 
       // 5. Render dense warm-golden center ASCII cells
@@ -1204,6 +1319,9 @@ export default function BloomingFlowers({
       observer.disconnect();
       if (trackWindowPointer) {
         window.removeEventListener('pointermove', onWindowPointerMove);
+        window.removeEventListener('pointerdown', onWindowPointerDown);
+        window.removeEventListener('pointerup', onWindowPointerUp);
+        window.removeEventListener('pointercancel', onWindowPointerCancel);
         window.removeEventListener('pointerleave', onWindowPointerLeave);
       }
     };

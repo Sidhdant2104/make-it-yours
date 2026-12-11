@@ -742,10 +742,11 @@ export default function Creator() {
             <div className="creator-preview-inner">
               {step >= 2 && cutoutPhoto ? (
                 <>
-                  <BloomingFlowers active={bloomActive} replayKey={replay} compact className="preview-flowers" />
+                  <BloomingFlowers active={bloomActive} replayKey={replay} compact interactive className="preview-flowers" />
                   <DustPortrait
                     imageUrl={cutoutPhoto}
                     compact
+                    interactive
                     replayKey={replay}
                     onStart={handlePortraitStart}
                     className="creator-live-portrait"
