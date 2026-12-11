@@ -9,25 +9,29 @@ function readRel(rel: string): string {
   return fs.readFileSync(path.join(ROOT, rel), 'utf8');
 }
 
-test('DustPortrait implements a real per-pixel particle physics system with square pixels, scatter, click burst, and reformation', () => {
+test('DustPortrait preserves original ASCII glyph rendering while driving per-character scatter and spring physics', () => {
   const src = readRel('src/DustPortrait.tsx');
 
-  // Real SoA per-pixel state (position, velocity, target home position)
-  assert.match(src, /px:\s*Float32Array;/);
-  assert.match(src, /py:\s*Float32Array;/);
+  // Exact original ASCII glyph density, resolution, and atlas mapping preserved
+  assert.equal(
+    src.includes(`const PIXEL_GLYPHS = " .,:;!'\\\`^~-=+*/\\\\|()[]{}<>ilItfrxvcz0123456789CLJQOUabdeghknopqsuyXZ#%&@$MW";`) ||
+      src.includes("const PIXEL_GLYPHS = \" .,:;!'`^~-=+*/\\\\|()[]{}<>ilItfrxvcz0123456789CLJQOUabdeghknopqsuyXZ#%&@$MW\";"),
+    true,
+  );
+  assert.match(src, /getGlyphAtlas\(PIXEL_GLYPHS, 48\)/);
+  assert.match(src, /const maxCells = mobile \? 14000 : 34000;/);
+  assert.match(src, /const cellWidth = \(mobile \? 2\.25 : 1\.85\) \/ fidelityScale;/);
+  assert.match(src, /float luma = 0\.45 \+ 0\.55 \* pow\(v_tone, 0\.72\);/);
+  assert.match(src, /texture2D\(u_atlas, uv\)\.a/);
+  assert.match(src, /ctx2d\.drawImage\(\s*atlas\.canvas/);
+
+  // Real per-character physics (displacement relative to rest target, velocity, click bursts, spring return)
+  assert.match(src, /dispX:\s*Float32Array;/);
+  assert.match(src, /dispY:\s*Float32Array;/);
   assert.match(src, /vx:\s*Float32Array;/);
   assert.match(src, /vy:\s*Float32Array;/);
-  assert.match(src, /tx:\s*Float32Array;/);
-  assert.match(src, /ty:\s*Float32Array;/);
-
-  // Crisp square pixel rendering in both WebGL and Canvas2D fallback
-  assert.match(src, /float box = max\(d\.x, d\.y\);/);
-  assert.match(src, /ctx2d\.fillRect\(px\[i\] - half, py\[i\] - half, sz, sz\);/);
-
-  // Continuous cursor/touch repulsion, click/tap explosion bursts, and damped spring return
   assert.match(src, /const queueBurst =/);
-  assert.match(src, /const stiffness =/);
-  assert.match(src, /let ax = \(restX - x\) \* stiffness - curVx \* damping;/);
+  assert.match(src, /const ax = -dx \* stiffness - curVx \* damping;/);
   assert.match(src, /gl\.bufferSubData\(gl\.ARRAY_BUFFER, 0, system\.livePos\);/);
 
   // Mobile finger touch + pan-y scroll safety
