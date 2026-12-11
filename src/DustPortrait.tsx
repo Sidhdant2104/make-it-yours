@@ -110,20 +110,21 @@ function buildCells(
       const normalized = clamp((raw - low) / (high - low));
       const tone = clamp(Math.pow(normalized, 0.78) + edge * 0.12);
 
-      const isFace = bounds
-        ? nx >= bounds.left - faceW * 0.1 &&
-          nx <= bounds.right + faceW * 0.1 &&
-          ny >= bounds.top - faceH * 0.12 &&
-          ny <= bounds.bottom + faceH * 0.12
-        : Math.hypot((nx - fx) / faceW, (ny - fy) / faceH) < 1.15;
-      const head = ny < fy + faceH * 0.78;
-      const hair = head && !isFace;
-      const body = ny > fy + faceH * 0.22 && !isFace;
+      // Smooth continuous silhouette weights prevent sharp displacement seams between face, hair, neck, and shoulders.
+      const faceDx = (nx - fx) / (faceW * 0.62);
+      const faceDy = (ny - fy) / (faceH * 0.64);
+      const faceDistSq = faceDx * faceDx + faceDy * faceDy;
+      const faceWeight = Math.exp(-faceDistSq * 0.85);
+
+      const chinY = fy + faceH * 0.42;
+      const headMask = 1 - smooth(chinY - faceH * 0.12, chinY + faceH * 0.48, ny);
+      const hairWeight = clamp(headMask * (1 - faceWeight * 0.92));
+      const bodyWeight = smooth(fy + faceH * 0.08, fy + faceH * 0.68, ny) * (1 - faceWeight * 0.85);
 
       let order: number;
-      if (isFace) {
+      if (faceWeight > 0.45) {
         order = 0.025 + clamp((ny - (fy - faceH * 0.5)) / faceH) * 0.08 + hash(row * columns + col) * 0.07;
-      } else if (hair) {
+      } else if (headMask > 0.45) {
         order = 0.11 + hash(row * columns + col + 93) * 0.12;
       } else {
         order =
@@ -152,9 +153,9 @@ function buildCells(
         tone,
         arrival: order,
         seed: hash(row * columns + col + 11),
-        face: isFace ? 1 : 0,
-        hair: hair ? 1 : 0,
-        body: body ? 1 : 0,
+        face: clamp(faceWeight),
+        hair: clamp(hairWeight),
+        body: clamp(bodyWeight),
         iris: clamp(iris),
       });
     }
@@ -216,6 +217,7 @@ uniform vec2 u_gaze;
 uniform vec2 u_cursor;
 uniform float u_presence;
 uniform float u_pressMode;
+uniform vec2 u_lean;
 uniform vec4 u_wake[${WAKE_COUNT}];
 
 varying float v_alpha;
@@ -250,66 +252,68 @@ void main() {
 
   float liveFactor = (1.0 - u_motionOff) * max(settled, smooth01(0.72, 0.92, progress));
   if (liveFactor > 0.001) {
-    // Gentle organic breathing & hair motion
-    float breathing = a_flags.z * sin(u_time * 0.85) * 0.48;
+    // Spatially coherent organic breathing & hair wave (no per-pixel random noise tearing)
+    float breathing = a_flags.z * sin(u_time * 0.85) * 0.52;
     float hairWave = a_flags.y * (
-      sin(u_time * 0.78 + a_target.y * 0.025 + seed * 4.0) * 0.92 +
-      sin(u_time * 0.34 + a_target.x * 0.015) * 0.38
+      sin(u_time * 0.78 + a_target.y * 0.024 + a_target.x * 0.012) * 0.95 +
+      sin(u_time * 0.34 + a_target.x * 0.016) * 0.4
     );
     pos.x += (breathing + hairWave + u_gaze.x * 1.45 * a_flags.w) * liveFactor;
-    pos.y += (a_flags.z * cos(u_time * 0.65) * 0.2 + u_gaze.y * 0.85 * a_flags.w) * liveFactor;
+    pos.y += (a_flags.z * cos(u_time * 0.65) * 0.24 + u_gaze.y * 0.85 * a_flags.w) * liveFactor;
 
-    // Smooth dimensional scroll spread
+    // Subtle unified posture sway connecting head, neck, and shoulders as one silhouette
+    float heightFactor = clamp(1.15 - (a_target.y / max(1.0, u_resolution.y)) * 0.7, 0.35, 1.15);
+    pos += u_lean * heightFactor * liveFactor;
+
+    // Smooth coherent scroll expansion without noisy per-cell gaps
     if (u_scroll > 0.0005) {
       vec2 deltaC = a_target - u_center;
-      float layerDepth = mix(mix(0.75, 1.12, a_flags.z), 0.3, a_flags.x);
-      float scatter = (0.85 + seed * 0.35) * layerDepth;
-      pos.x += deltaC.x * u_scroll * 0.24 * scatter;
-      pos.y += deltaC.y * u_scroll * 0.16 * scatter + (seed - 0.5) * u_scroll * 12.0 * layerDepth;
+      float layerDepth = mix(0.65, 0.92, a_flags.z) * (1.0 - a_flags.x * 0.45);
+      pos.x += deltaC.x * u_scroll * 0.16 * layerDepth;
+      pos.y += deltaC.y * u_scroll * 0.12 * layerDepth;
     }
 
-    // Fluid damped cursor force field + multi-tap wake trail
-    float faceDamp = mix(1.0, 0.28, a_flags.x);
+    // Continuous, singularity-free Gaussian force field + coherent wake flow.
+    // Smooth transitions across face/hair/body weights keep adjacent pixels locked together.
+    float regionDamp = mix(1.0, 0.48, a_flags.x);
     vec2 totalDisp = vec2(0.0);
 
     if (u_presence > 0.001) {
       vec2 d = pos - u_cursor;
-      float dist = length(d);
-      float radius = 84.0;
-      if (dist < radius) {
-        float w = 1.0 - smooth01(4.0, radius, dist);
-        w = w * w * u_presence;
-        vec2 dir = dist > 0.001 ? d / dist : vec2(0.0, -1.0);
-        float signDir = u_pressMode > 0.5 ? -1.0 : 1.0;
-        totalDisp += dir * w * 8.5 * signDir;
-      }
+      float dist2 = dot(d, d);
+      float sigma = 88.0;
+      float g = exp(-dist2 / (2.0 * sigma * sigma));
+      float signDir = u_pressMode > 0.5 ? -1.0 : 1.0;
+
+      // Singularity-free gentle ripple: vanishes smoothly to 0 at cursor center so no hole opens
+      vec2 ripple = (d / sigma) * g * 8.2 * signDir;
+      // Coherent wave crest perpendicular + subtle upward lift
+      vec2 swirl = vec2(-d.y, d.x) / sigma * g * 2.2;
+      totalDisp += (ripple + swirl) * u_presence;
     }
 
     for (int i = 0; i < ${WAKE_COUNT}; i++) {
       vec4 wk = u_wake[i];
       if (wk.w > 0.002) {
         vec2 wd = pos - wk.xy;
-        float wdist = length(wd);
-        float wradius = 78.0;
-        if (wdist < wradius) {
-          float falloff = 1.0 - smooth01(3.0, wradius, wdist);
-          falloff = falloff * falloff * wk.w;
-          vec2 wdir = wdist > 0.001 ? wd / wdist : vec2(0.0, -1.0);
-          vec2 flow = wk.zw * 0.016;
-          totalDisp += (wdir * 5.2 + flow) * falloff;
-        }
+        float wdist2 = dot(wd, wd);
+        float wsigma = 84.0;
+        float wg = exp(-wdist2 / (2.0 * wsigma * wsigma)) * wk.w;
+        // Coherent directional silk drag along cursor velocity + gentle ripple
+        vec2 flow = wk.zw * 0.013;
+        vec2 wakeRipple = (wd / wsigma) * 3.8;
+        totalDisp += (flow + wakeRipple) * wg;
       }
     }
 
-    // Clamp max displacement so portrait anatomy never distorts
-    float maxDisp = mix(12.0, 4.2, a_flags.x);
-    float dispLen = length(totalDisp * faceDamp);
+    // Smooth displacement threshold prevents stretching or detaching any silhouette region
+    float maxDisp = mix(10.5, 5.2, a_flags.x);
+    vec2 dampedDisp = totalDisp * regionDamp;
+    float dispLen = length(dampedDisp);
     if (dispLen > maxDisp) {
-      totalDisp = (totalDisp * faceDamp) * (maxDisp / dispLen);
-    } else {
-      totalDisp = totalDisp * faceDamp;
+      dampedDisp *= maxDisp / dispLen;
     }
-    pos += totalDisp * liveFactor;
+    pos += dampedDisp * liveFactor;
   }
 
   float shimmer = u_motionOff > 0.5 ? 1.0 : (0.93 + 0.07 * sin(u_time * 1.65 + seed * 28.0));
@@ -382,6 +386,7 @@ export default function DustPortrait({
   className = '',
   reduced = false,
   compact = false,
+  interactive,
   replayKey = 0,
   scrollRef,
   onStart,
@@ -392,6 +397,7 @@ export default function DustPortrait({
   className?: string;
   reduced?: boolean;
   compact?: boolean;
+  interactive?: boolean;
   replayKey?: number;
   scrollRef?: RefObject<number>;
   onStart?: () => void;
@@ -506,6 +512,10 @@ export default function DustPortrait({
     let cursorVx = 0;
     let cursorVy = 0;
     let cursorPresence = 0;
+    let leanX = 0;
+    let leanY = 0;
+    let leanVx = 0;
+    let leanVy = 0;
     let lastWakeX = -9999;
     let lastWakeY = -9999;
     let wakeCursor = 0;
@@ -520,22 +530,23 @@ export default function DustPortrait({
     let dpr = 1;
     let staticRendered = false;
 
+    const trackWindowPointer = interactive ?? (!compact && !reduced);
     const onWindowPointerMove = (e: PointerEvent) => {
-      if (compact || reduced) return;
+      if (!trackWindowPointer) return;
       const rect = canvas.getBoundingClientRect();
       pointer.current.x = e.clientX - rect.left;
       pointer.current.y = e.clientY - rect.top;
       pointer.current.active =
-        e.clientX >= rect.left - 80 &&
-        e.clientX <= rect.right + 80 &&
-        e.clientY >= rect.top - 80 &&
-        e.clientY <= rect.bottom + 80;
+        e.clientX >= rect.left - 48 &&
+        e.clientX <= rect.right + 48 &&
+        e.clientY >= rect.top - 48 &&
+        e.clientY <= rect.bottom + 48;
     };
     const onWindowPointerLeave = () => {
       pointer.current.active = false;
       pointer.current.mode = 0;
     };
-    if (!compact && !reduced) {
+    if (trackWindowPointer) {
       window.addEventListener('pointermove', onWindowPointerMove, { passive: true });
       window.addEventListener('pointerleave', onWindowPointerLeave);
     }
@@ -563,8 +574,8 @@ export default function DustPortrait({
 
       const mobile = cssWidth < 600;
       const aspect = portrait.image.width / portrait.image.height;
-      const maxWidthRatio = compact ? 0.68 : mobile ? 0.6 : 0.52;
-      const maxHeightRatio = compact ? 0.68 : 0.84;
+      const maxWidthRatio = compact ? 0.6 : mobile ? 0.6 : 0.52;
+      const maxHeightRatio = compact ? 0.72 : 0.84;
       const targetH = Math.min(cssHeight * maxHeightRatio, (cssWidth * maxWidthRatio) / aspect);
       const targetW = targetH * aspect;
       const draw = { x: (cssWidth - targetW) / 2, y: (cssHeight - targetH) / 2, width: targetW, height: targetH };
@@ -684,6 +695,16 @@ export default function DustPortrait({
       const gazeLerp = 1 - Math.exp(-dt * 7.5);
       gazeX += (targetGazeX - gazeX) * gazeLerp;
       gazeY += (targetGazeY - gazeY) * gazeLerp;
+
+      // Smooth unified silhouette lean spring (connects face, head, neck, and shoulders)
+      const targetLeanX = !motionOff ? targetGazeX * 3.2 * cursorPresence : 0;
+      const targetLeanY = !motionOff ? targetGazeY * 1.8 * cursorPresence : 0;
+      const leanStiff = 68;
+      const leanDamp = 14;
+      leanVx += ((targetLeanX - leanX) * leanStiff - leanVx * leanDamp) * dt;
+      leanVy += ((targetLeanY - leanY) * leanStiff - leanVy * leanDamp) * dt;
+      leanX += leanVx * dt;
+      leanY += leanVy * dt;
     };
 
     const renderWebGL = (elapsed: number, motionOff: boolean) => {
@@ -746,6 +767,7 @@ export default function DustPortrait({
       gl.uniform2f(gl.getUniformLocation(pProg, 'u_cursor'), cursorX, cursorY);
       gl.uniform1f(gl.getUniformLocation(pProg, 'u_presence'), cursorPresence);
       gl.uniform1f(gl.getUniformLocation(pProg, 'u_pressMode'), pointer.current.mode === 1 ? 1 : 0);
+      gl.uniform2f(gl.getUniformLocation(pProg, 'u_lean'), leanX, leanY);
       gl.uniform4fv(gl.getUniformLocation(pProg, 'u_wake[0]'), wakeUniform);
 
       gl.drawArrays(gl.POINTS, 0, cellCount);
@@ -822,7 +844,7 @@ export default function DustPortrait({
     return () => {
       unsubscribe();
       observer.disconnect();
-      if (!compact && !reduced) {
+      if (trackWindowPointer) {
         window.removeEventListener('pointermove', onWindowPointerMove);
         window.removeEventListener('pointerleave', onWindowPointerLeave);
       }
@@ -838,7 +860,7 @@ export default function DustPortrait({
         if (atlasTex) gl.deleteTexture(atlasTex);
       }
     };
-  }, [portrait, compact, replayKey, reduced, scrollRef]);
+  }, [portrait, compact, interactive, replayKey, reduced, scrollRef]);
 
   const updatePointer = useCallback((event: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();

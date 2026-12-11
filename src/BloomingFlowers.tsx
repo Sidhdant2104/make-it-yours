@@ -796,6 +796,7 @@ export default function BloomingFlowers({
   replayKey = 0,
   compact = false,
   reduced = false,
+  interactive,
   staggerOffset = 0,
   scrollRef,
   className = '',
@@ -804,6 +805,7 @@ export default function BloomingFlowers({
   replayKey?: number;
   compact?: boolean;
   reduced?: boolean;
+  interactive?: boolean;
   staggerOffset?: number;
   scrollRef?: RefObject<number>;
   className?: string;
@@ -839,8 +841,9 @@ export default function BloomingFlowers({
 
     const prefersReduced = () => reduced || (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false);
 
+    const trackWindowPointer = interactive ?? (!compact && !reduced);
     const onWindowPointerMove = (e: PointerEvent) => {
-      if (compact || reduced) return;
+      if (!trackWindowPointer) return;
       const rect = host.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
@@ -855,7 +858,7 @@ export default function BloomingFlowers({
     const onWindowPointerLeave = () => {
       pointerActive = false;
     };
-    if (!compact && !reduced) {
+    if (trackWindowPointer) {
       window.addEventListener('pointermove', onWindowPointerMove, { passive: true });
       window.addEventListener('pointerleave', onWindowPointerLeave);
     }
@@ -1056,12 +1059,11 @@ export default function BloomingFlowers({
         if (motionOff || cursorPresence <= 0.01) return [x, y];
         const dx = x - cursorX;
         const dy = y - cursorY;
-        const dist = Math.hypot(dx, dy);
-        const radius = 64;
-        if (dist >= radius) return [x, y];
-        const falloff = 1 - smooth(6, radius, dist);
-        const force = falloff * falloff * strength * cursorPresence;
-        return [x + (dx / (dist || 1)) * force, y + (dy / (dist || 1)) * force];
+        const dist2 = dx * dx + dy * dy;
+        const sigma = 54;
+        if (dist2 > sigma * sigma * 4.5) return [x, y];
+        const g = Math.exp(-dist2 / (2 * sigma * sigma)) * cursorPresence;
+        return [x + (dx / sigma) * g * strength, y + (dy / sigma) * g * strength];
       };
 
       // 1. Render precomputed stem ASCII cells along each live curve
@@ -1200,12 +1202,12 @@ export default function BloomingFlowers({
     return () => {
       unsubscribe();
       observer.disconnect();
-      if (!compact && !reduced) {
+      if (trackWindowPointer) {
         window.removeEventListener('pointermove', onWindowPointerMove);
         window.removeEventListener('pointerleave', onWindowPointerLeave);
       }
     };
-  }, [active, replayKey, compact, reduced, staggerOffset, scrollRef]);
+  }, [active, replayKey, compact, interactive, reduced, staggerOffset, scrollRef]);
 
   return (
     <div ref={hostRef} className={`blooming-flowers ${className}`} aria-hidden="true">
