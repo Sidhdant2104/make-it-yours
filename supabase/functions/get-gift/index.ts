@@ -1,14 +1,24 @@
-import { corsHeaders, createServiceClient, jsonResponse, requireAuthenticatedCreator } from '../_shared/supabase.ts';
+import {
+  corsPreflightResponse,
+  createServiceClient,
+  jsonResponse,
+  requireAuthenticatedCreator,
+} from '../_shared/supabase.ts';
 import { UUID_ANY_RE } from '../_shared/rewardSecurity.ts';
 
 const SIGNED_URL_TTL_SECONDS = 900; // 15 minutes
+const ALLOWED_METHODS = 'GET, OPTIONS';
+
+function respond(req: Request, status: number, body: Record<string, unknown>) {
+  return jsonResponse(req, status, body, ALLOWED_METHODS);
+}
 
 Deno.serve(async req => {
   if (req.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: corsHeaders(req) });
+    return corsPreflightResponse(req, ALLOWED_METHODS);
   }
   if (req.method !== 'GET') {
-    return jsonResponse(req, 405, { error: 'Method not allowed.' });
+    return respond(req, 405, { error: 'Method not allowed.' });
   }
 
   try {
@@ -22,20 +32,20 @@ Deno.serve(async req => {
     if (isPreview) {
       const auth = await requireAuthenticatedCreator(req);
       if ('error' in auth) {
-        return jsonResponse(req, auth.status, { error: auth.error });
+        return respond(req, auth.status, { error: auth.error });
       }
       if (!UUID_ANY_RE.test(id)) {
-        return jsonResponse(req, 400, { error: 'Invalid gift identifier.' });
+        return respond(req, 400, { error: 'Invalid gift identifier.' });
       }
       const { data: row, error } = await admin
         .from('experiences')
-        .select('id, slug, creator_id, recipient_name, message, theme, storage_path, uploaded_image_url, animation_config, status, reward_status, created_at')
+        .select('id, slug, creator_id, recipient_name, message, theme, storage_path, uploaded_image_url, animation_config, status, created_at')
         .eq('id', id)
         .eq('creator_id', auth.user.id)
         .maybeSingle();
 
       if (error || !row) {
-        return jsonResponse(req, 404, { error: 'Gift not found.' });
+        return respond(req, 404, { error: 'Gift not found.' });
       }
 
       let photoUrl: string | undefined;
@@ -46,7 +56,7 @@ Deno.serve(async req => {
         photoUrl = signed?.signedUrl;
       }
 
-      return jsonResponse(req, 200, {
+      return respond(req, 200, {
         gift: {
           id: row.id,
           slug: row.slug,
@@ -55,24 +65,23 @@ Deno.serve(async req => {
           sender: row.theme?.sender || row.animation_config?.sender || undefined,
           photo: photoUrl,
           status: row.status,
-          rewardStatus: row.reward_status,
           createdAt: row.created_at,
         },
       });
     }
 
     if (!UUID_ANY_RE.test(slug)) {
-      return jsonResponse(req, 404, { error: 'Gift not found.' });
+      return respond(req, 404, { error: 'Gift not found.' });
     }
 
     const { data, error } = await admin.rpc('get_public_experience', { p_slug: slug });
     if (error) {
-      return jsonResponse(req, 500, { error: 'Could not load this gift.' });
+      return respond(req, 500, { error: 'Could not load this gift.' });
     }
 
     const row = Array.isArray(data) ? data[0] : data;
     if (!row) {
-      return jsonResponse(req, 404, { error: 'Gift not found.' });
+      return respond(req, 404, { error: 'Gift not found.' });
     }
 
     let photoUrl: string | undefined;
@@ -90,7 +99,7 @@ Deno.serve(async req => {
       photoUrl = signed?.signedUrl;
     }
 
-    return jsonResponse(req, 200, {
+    return respond(req, 200, {
       gift: {
         id: row.id,
         slug: row.slug,
@@ -103,6 +112,6 @@ Deno.serve(async req => {
       },
     });
   } catch {
-    return jsonResponse(req, 500, { error: 'Could not load this gift.' });
+    return respond(req, 500, { error: 'Could not load this gift.' });
   }
 });

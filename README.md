@@ -1,53 +1,40 @@
 # Solenne
 
-An authenticated digital gifting experience built with React, Vite, TypeScript, WebGL ASCII shaders, MediaPipe Vision, and Supabase.
+A focused digital gifting experience that turns a personal photograph into a living ASCII portrait framed by blooming ASCII flowers, shared through a private permanent link.
 
-## Run locally
+## Architecture Overview
 
-```sh
-npm install
-npm run dev
-```
+- **Frontend:** React + TypeScript + Vite (`src/`), deployed on Vercel with strict Content Security Policy and security headers (`vercel.json`).
+- **Authentication:** Supabase Email/Password + Google OAuth + optional Cloudflare Turnstile CAPTCHA. Anonymous sign-in is disabled for creators.
+- **Private Storage:** Uploaded photographs are verified server-side (magic bytes, dimensions, pixel limits, per-creator quotas) and stored in a private `experience-photos` bucket accessed only via short-lived signed URLs.
+- **Database:** PostgreSQL + Row Level Security (`supabase/schema.sql`) with database-level workflow triggers, length/size constraints, and creator quotas.
 
-## Security & Backend Setup (Required)
-
-Solenne fails closed when Supabase is not configured. Creators must sign in with an email/password or Google account; recipients open published `/e/:slug` gifts without an account.
+## Setup
 
 ### 1. Supabase Database & Private Storage
 
 1. Create a Supabase project.
 2. Under **Authentication → Providers**, disable anonymous sign-ins and enable **Email** (and optionally **Google OAuth** with your Google Client ID/Secret and redirect URL `https://<your-domain>/create`).
 3. Under **Authentication → Protection**, enable **Cloudflare Turnstile CAPTCHA** and set `VITE_TURNSTILE_SITE_KEY` in `.env.local` / Vercel.
-4. Run [`supabase/schema.sql`](supabase/schema.sql) (or [`supabase/migrations/20261211155137_security_hardening_and_ads.sql`](supabase/migrations/20261211155137_security_hardening_and_ads.sql) for existing deployments) in the Supabase SQL Editor.
+4. Apply the schema migrations in `supabase/migrations/` (or [`supabase/schema.sql`](supabase/schema.sql) on a fresh database).
 
 ### 2. Deploy Supabase Edge Functions & Secrets
 
 Deploy the backend functions in `supabase/functions/`:
 - `upload-experience-photo` (validates magic bytes, dimensions, MIME type, and per-user quotas before writing to private `experience-photos`)
-- `create-reward-session` (issues unique nonces bound to authenticated creator + draft)
-- `gam-ssv-callback` (verifies Google Ad Manager / AdMob ECDSA-SHA256 SSV callbacks idempotently)
-- `publish-gift` (consumes verified reward transaction and publishes UUID v4 slug)
+- `publish-gift` (validates creator ownership, draft photo, and publish rate limit before issuing a permanent UUID v4 shareable link)
 - `get-gift` (returns published gifts and short-lived 15-minute signed photo URLs)
 - `manage-gift` (creator-owned gift revocation and permanent deletion of rows + storage objects)
 
 Set server-only secrets in Supabase (`supabase secrets set`):
-- `GAM_REWARDED_AD_UNIT_PATH` (e.g. `/1234567/solenne_rewarded_unlock`)
-- `ALLOWED_ORIGIN` (your Vercel production origin, e.g. `https://solenne.vercel.app`)
+- `ALLOWED_ORIGIN` (your Vercel production origin, e.g. `https://sollene-giftyourlovedones.vercel.app`)
 
-### 3. Google Ad Manager Rewarded Ads
-
-1. Create a Rewarded Ad unit in Google Ad Manager and configure Server-Side Verification (SSV) pointing to:
-   `https://<project>.supabase.co/functions/v1/gam-ssv-callback`
-2. Set `VITE_GAM_AD_UNIT_PATH` in `.env.local` and Vercel environment variables, and `GAM_REWARDED_AD_UNIT_PATH` in Supabase Edge Function secrets.
-3. Link generation stays locked until the backend verifies the SSV callback signature and updates `reward_transactions`.
-
-### 4. Frontend Environment Variables (`.env.local` / Vercel)
+### 3. Frontend Environment Variables (`.env.local` / Vercel)
 
 Copy `.env.example` to `.env.local` and set:
 - `VITE_SUPABASE_URL`
 - `VITE_SUPABASE_ANON_KEY`
 - `VITE_TURNSTILE_SITE_KEY` (optional, required if Supabase Auth CAPTCHA is enabled)
-- `VITE_GAM_AD_UNIT_PATH`
 
 Never place `SUPABASE_SERVICE_ROLE_KEY` in any `VITE_*` variable or client file.
 

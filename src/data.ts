@@ -1,7 +1,6 @@
 import { createClient } from '@supabase/supabase-js';
 
-export type GiftStatus = 'draft' | 'pending_reward' | 'reward_verified' | 'published' | 'revoked';
-export type RewardStatus = 'none' | 'pending' | 'verified' | 'consumed' | 'failed';
+export type GiftStatus = 'draft' | 'published' | 'revoked';
 
 export type Gift = {
   id: string;
@@ -12,16 +11,7 @@ export type Gift = {
   photo?: string;
   storagePath?: string;
   status: GiftStatus;
-  rewardStatus: RewardStatus;
   createdAt: string;
-};
-
-export type RewardSession = {
-  transactionId: string;
-  transactionNonce: string;
-  adUnitPath: string;
-  customData: string;
-  expiresAt: string;
 };
 
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
@@ -160,6 +150,11 @@ async function invokeEdgeJson<T>(
   return payload;
 }
 
+function normalizeGiftStatus(raw: unknown): GiftStatus {
+  if (raw === 'published' || raw === 'revoked') return raw;
+  return 'draft';
+}
+
 function fromRow(r: Record<string, unknown>): Gift {
   const theme = (r.theme as Record<string, unknown> | null) || {};
   const anim = (r.animation_config as Record<string, unknown> | null) || {};
@@ -178,8 +173,7 @@ function fromRow(r: Record<string, unknown>): Gift {
     message,
     sender,
     storagePath: typeof r.storage_path === 'string' ? r.storage_path : undefined,
-    status: (typeof r.status === 'string' ? r.status : 'draft') as GiftStatus,
-    rewardStatus: (typeof r.reward_status === 'string' ? r.reward_status : 'none') as RewardStatus,
+    status: normalizeGiftStatus(r.status),
     createdAt: String(r.created_at || ''),
   };
 }
@@ -219,7 +213,7 @@ export async function saveDraftGift(input: {
       })
       .eq('id', input.id)
       .eq('creator_id', user.id)
-      .select('id, slug, recipient_name, message, theme, storage_path, status, reward_status, created_at')
+      .select('id, slug, recipient_name, message, theme, storage_path, status, created_at')
       .single();
 
     if (error || !data) {
@@ -241,10 +235,9 @@ export async function saveDraftGift(input: {
       storage_path: input.storagePath,
       animation_config: { animation: 'living-portrait', flowers: 'symmetrical-bloom', sender },
       status: 'draft',
-      reward_status: 'none',
       is_public: false,
     })
-    .select('id, slug, recipient_name, message, theme, storage_path, status, reward_status, created_at')
+    .select('id, slug, recipient_name, message, theme, storage_path, status, created_at')
     .single();
 
   if (error || !data) {
@@ -253,29 +246,10 @@ export async function saveDraftGift(input: {
   return fromRow(data as Record<string, unknown>);
 }
 
-export async function createRewardSession(experienceId: string): Promise<RewardSession> {
-  return invokeEdgeJson<RewardSession>('create-reward-session', {
-    method: 'POST',
-    body: { action: 'create', experienceId },
-    authRequired: true,
-  });
-}
-
-export async function checkRewardStatus(
-  experienceId: string,
-  transactionNonce: string,
-): Promise<{ status: RewardStatus | 'expired'; verifiedAt?: string | null }> {
-  return invokeEdgeJson<{ status: RewardStatus | 'expired'; verifiedAt?: string | null }>('create-reward-session', {
-    method: 'POST',
-    body: { action: 'status', experienceId, transactionNonce },
-    authRequired: true,
-  });
-}
-
-export async function publishVerifiedGift(experienceId: string, transactionNonce: string): Promise<{ slug: string }> {
+export async function publishGift(experienceId: string): Promise<{ slug: string }> {
   return invokeEdgeJson<{ slug: string }>('publish-gift', {
     method: 'POST',
-    body: { experienceId, transactionNonce },
+    body: { experienceId },
     authRequired: true,
   });
 }
@@ -314,7 +288,7 @@ export async function listGifts(): Promise<Gift[]> {
   const { client, user } = await requireAuthenticatedToken();
   const { data, error } = await client
     .from('experiences')
-    .select('id, slug, recipient_name, message, theme, storage_path, status, reward_status, created_at')
+    .select('id, slug, recipient_name, message, theme, storage_path, status, created_at')
     .eq('creator_id', user.id)
     .order('created_at', { ascending: false });
 

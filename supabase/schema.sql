@@ -1,4 +1,4 @@
--- Solenne Canonical Database & Storage Schema (includes security hardening & rewarded ad workflow)
+-- Solenne Canonical Database & Storage Schema (direct authenticated publishing & private storage)
 
 create table if not exists public.experiences (
   id uuid primary key default gen_random_uuid(),
@@ -12,14 +12,12 @@ create table if not exists public.experiences (
   uploaded_image_url text,
   animation_config jsonb not null default '{}'::jsonb,
   status text not null default 'draft',
-  reward_status text not null default 'none',
   is_public boolean not null default false,
   published_at timestamptz,
   revoked_at timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
-  constraint experiences_status_check check (status in ('draft', 'pending_reward', 'reward_verified', 'published', 'revoked')),
-  constraint experiences_reward_status_check check (reward_status in ('none', 'pending', 'verified', 'consumed', 'failed')),
+  constraint experiences_status_check check (status in ('draft', 'published', 'revoked')),
   constraint experiences_recipient_name_len_check check (char_length(trim(recipient_name)) between 1 and 80),
   constraint experiences_message_len_check check (char_length(message) <= 500),
   constraint experiences_theme_size_check check (pg_column_size(theme) <= 2048),
@@ -36,34 +34,6 @@ create table if not exists public.experiences (
 );
 
 alter table public.experiences enable row level security;
-
-create table if not exists public.reward_transactions (
-  id uuid primary key default gen_random_uuid(),
-  transaction_nonce text unique not null,
-  experience_id uuid not null references public.experiences(id) on delete cascade,
-  creator_id uuid not null references auth.users(id) on delete cascade,
-  ad_provider text not null default 'google_ad_manager',
-  status text not null default 'pending' check (status in ('pending', 'verified', 'consumed', 'failed', 'expired')),
-  provider_event_id text unique,
-  reward_item text,
-  reward_amount integer,
-  verified_at timestamptz,
-  consumed_at timestamptz,
-  expires_at timestamptz not null default (now() + interval '15 minutes'),
-  created_at timestamptz not null default now()
-);
-
-create index if not exists idx_reward_transactions_creator on public.reward_transactions(creator_id, created_at desc);
-create index if not exists idx_reward_transactions_experience on public.reward_transactions(experience_id, status);
-
-alter table public.reward_transactions enable row level security;
-revoke all on public.reward_transactions from anon, public, authenticated;
-grant select on public.reward_transactions to authenticated;
-
-drop policy if exists "Creators can view own reward transactions" on public.reward_transactions;
-create policy "Creators can view own reward transactions"
-  on public.reward_transactions for select to authenticated
-  using (auth.uid() = creator_id);
 
 create table if not exists public.rate_limits (
   key text primary key,
@@ -90,7 +60,6 @@ begin
 
   if TG_OP = 'INSERT' then
     NEW.status := 'draft';
-    NEW.reward_status := 'none';
     NEW.is_public := false;
     NEW.published_at := null;
     NEW.revoked_at := null;
@@ -107,21 +76,17 @@ begin
     if OLD.status = 'published' and NEW.status = 'revoked' then
       NEW.is_public := false;
       NEW.revoked_at := coalesce(NEW.revoked_at, now());
-      NEW.reward_status := OLD.reward_status;
       NEW.published_at := OLD.published_at;
       NEW.updated_at := now();
       return NEW;
     end if;
 
-    if NEW.status in ('reward_verified', 'published')
-       or NEW.reward_status in ('verified', 'consumed')
-       or NEW.is_public = true then
-      raise exception 'Reward verification is required before publishing' using errcode = '42501';
+    if NEW.status = 'published' or NEW.is_public = true then
+      raise exception 'Gifts must be published through the publish service' using errcode = '42501';
     end if;
 
-    if OLD.status in ('draft', 'pending_reward') and NEW.status in ('draft', 'pending_reward') then
+    if OLD.status = 'draft' and NEW.status = 'draft' then
       NEW.status := 'draft';
-      NEW.reward_status := 'none';
       NEW.is_public := false;
       NEW.published_at := null;
       NEW.revoked_at := null;
@@ -174,7 +139,7 @@ begin
   select count(*) into draft_count
   from public.experiences
   where creator_id = NEW.creator_id
-    and status in ('draft', 'pending_reward');
+    and status = 'draft';
   if draft_count >= 5 then
     raise exception 'Maximum active draft limit (5) reached. Publish or delete an existing draft.' using errcode = '54000';
   end if;
@@ -240,16 +205,8 @@ as $$
 declare
   removed_count integer := 0;
 begin
-  update public.reward_transactions
-  set status = 'expired'
-  where status = 'pending' and expires_at < now();
-
-  delete from public.reward_transactions
-  where status in ('expired', 'failed')
-    and created_at < now() - interval '7 days';
-
   delete from public.experiences
-  where status in ('draft', 'pending_reward')
+  where status = 'draft'
     and updated_at < now() - interval '7 days';
   get diagnostics removed_count = row_count;
 
@@ -278,7 +235,6 @@ create policy "Authenticated creators can add experiences"
     auth.uid() = creator_id
     and coalesce((auth.jwt() ->> 'is_anonymous')::boolean, false) = false
     and status = 'draft'
-    and reward_status = 'none'
     and is_public = false
   );
 

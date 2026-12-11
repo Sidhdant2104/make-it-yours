@@ -8,7 +8,6 @@ import {
   ExternalLink,
   ImagePlus,
   Monitor,
-  Play,
   RotateCcw,
   Share2,
   Smartphone,
@@ -17,6 +16,7 @@ import {
 import {
   copyToClipboard,
   findCreatorGift,
+  publishGift,
   saveDraftGift,
   uploadValidatedPhoto,
 } from './data';
@@ -24,7 +24,6 @@ import { MAX_PRE_CROP_BYTES, MAX_UPLOAD_BYTES, validateImageBinary } from './upl
 import DustPortrait from './DustPortrait';
 import BloomingFlowers from './BloomingFlowers';
 import PhotoCropper, { defaultCrop, exportCroppedCanvas, type CropState } from './PhotoCropper';
-import RewardedAdModal from './RewardedAdModal';
 
 const STEP_NAMES = ['Photograph', 'Personalize', 'Preview', 'Share'];
 
@@ -65,6 +64,7 @@ export default function Creator() {
 
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [publishing, setPublishing] = useState(false);
   const [loadingDraft, setLoadingDraft] = useState(false);
   const [error, setError] = useState('');
   const [draggingFile, setDraggingFile] = useState(false);
@@ -73,7 +73,6 @@ export default function Creator() {
   const [replay, setReplay] = useState(0);
   const [bloomActive, setBloomActive] = useState(false);
 
-  const [adModalOpen, setAdModalOpen] = useState(false);
   const [createdSlug, setCreatedSlug] = useState('');
   const [copied, setCopied] = useState(false);
 
@@ -262,7 +261,7 @@ export default function Creator() {
     }
   };
 
-  const handleUnlockShareLink = async () => {
+  const handlePublishGift = async () => {
     const ready = await prepareAndUploadCutout();
     if (!ready) {
       setStep(0);
@@ -275,7 +274,18 @@ export default function Creator() {
     }
     const savedId = draftId || (await saveCurrentDraft(ready.path));
     if (!savedId) return;
-    setAdModalOpen(true);
+
+    setPublishing(true);
+    setError('');
+    try {
+      const published = await publishGift(savedId);
+      setCreatedSlug(published.slug);
+      setStep(3);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not publish your gift link.');
+    } finally {
+      setPublishing(false);
+    }
   };
 
   const handleReplay = () => {
@@ -335,7 +345,7 @@ export default function Creator() {
     setCreatedSlug('');
     setError('');
     setBloomActive(false);
-    setAdModalOpen(false);
+    setPublishing(false);
     if (fileRef.current) fileRef.current.value = '';
   };
 
@@ -389,7 +399,7 @@ export default function Creator() {
           <p className="studio-intro">
             {step === 3
               ? 'Send this private link to open their portrait and blooming flowers.'
-              : 'Upload a photograph, write a heartfelt note, preview, and unlock their private link.'}
+              : 'Upload a photograph, write a heartfelt note, preview, and publish their private link.'}
           </p>
 
           <nav className="creator-steps creator-steps-4" aria-label="Creation steps">
@@ -617,8 +627,8 @@ export default function Creator() {
               </div>
 
               <div className="creator-tip">
-                <span>NEXT STEP · UNLOCK YOUR LINK</span>
-                <p>Watch a short ad to unlock your shareable link for {recipient.trim() || 'them'}.</p>
+                <span>NEXT STEP · PUBLISH YOUR GIFT</span>
+                <p>Generate a permanent private shareable link for {recipient.trim() || 'them'}.</p>
               </div>
             </section>
           )}
@@ -715,17 +725,17 @@ export default function Creator() {
                 <button
                   type="button"
                   className="button button-gold"
-                  disabled={saving || busy || !cutoutPhoto}
-                  onClick={() => void handleUnlockShareLink()}
+                  disabled={saving || publishing || busy || !cutoutPhoto}
+                  onClick={() => void handlePublishGift()}
                 >
-                  <Play size={14} /> {saving ? 'Saving draft…' : 'Generate Shareable Link'}
+                  <Share2 size={14} /> {publishing ? 'Generating link…' : saving ? 'Saving draft…' : 'Generate Shareable Link'}
                 </button>
               )}
             </div>
           )}
 
           <p className="privacy-note">
-            <span className="privacy-dot" /> Private by default. Drafts stay hidden until verified and published.
+            <span className="privacy-dot" /> Private by default. Drafts stay private until you publish them.
           </p>
         </section>
 
@@ -793,18 +803,6 @@ export default function Creator() {
           </div>
         </aside>
       </div>
-
-      <RewardedAdModal
-        open={adModalOpen}
-        experienceId={draftId}
-        recipientName={recipient.trim() || 'someone special'}
-        onClose={() => setAdModalOpen(false)}
-        onPublished={slug => {
-          setAdModalOpen(false);
-          setCreatedSlug(slug);
-          setStep(3);
-        }}
-      />
     </main>
   );
 }

@@ -633,7 +633,7 @@ function Dashboard() {
                           </button>
                         </>
                       )}
-                      {(g.status === 'draft' || g.status === 'pending_reward' || g.status === 'reward_verified') && (
+                      {g.status === 'draft' && (
                         <Link className="icon-action" to={`/create?draft=${encodeURIComponent(g.id)}`}>
                           <ExternalLink size={15} />
                           <span>Resume</span>

@@ -9,7 +9,7 @@ function readRel(rel: string): string {
   return fs.readFileSync(path.join(ROOT, rel), 'utf8');
 }
 
-test('frontend source contains no service_role key, anonymous auth, or localStorage photo storage', () => {
+test('frontend source and config contain no service_role key, anonymous auth, localStorage photos, or ad scripts', () => {
   const srcDir = path.join(ROOT, 'src');
   const files = fs.readdirSync(srcDir).filter(f => f.endsWith('.ts') || f.endsWith('.tsx'));
 
@@ -19,7 +19,12 @@ test('frontend source contains no service_role key, anonymous auth, or localStor
     assert.equal(/signInAnonymously/i.test(content), false, `Found signInAnonymously in src/${file}`);
     assert.equal(/solenne\.experiences\.v1/i.test(content), false, `Found insecure localStorage key in src/${file}`);
     assert.equal(/cdn\.jsdelivr\.net/i.test(content), false, `Found external jsdelivr CDN in src/${file}`);
+    assert.equal(/adsbygoogle|googlesyndication|doubleclick|googletag/i.test(content), false, `Found ad reference in src/${file}`);
   }
+
+  assert.equal(fs.existsSync(path.join(ROOT, 'src/RewardedAdModal.tsx')), false);
+  const indexHtml = readRel('index.html');
+  assert.equal(/adsbygoogle|googlesyndication|doubleclick/i.test(indexHtml), false);
 });
 
 test('self-hosted MediaPipe WASM files exist in public/mediapipe/wasm', () => {
@@ -28,25 +33,23 @@ test('self-hosted MediaPipe WASM files exist in public/mediapipe/wasm', () => {
   assert.equal(fs.existsSync(path.join(wasmDir, 'vision_wasm_internal.wasm')), true);
 });
 
-test('database schema and migration enforce RLS, private storage, triggers, quotas, and CHECK constraints', () => {
-  for (const sqlPath of ['supabase/schema.sql', 'supabase/migrations/20261211155137_security_hardening_and_ads.sql']) {
-    const sql = readRel(sqlPath);
-    assert.match(sql, /alter table public\.experiences enable row level security/i);
-    assert.match(sql, /alter table public\.reward_transactions enable row level security/i);
-    assert.match(sql, /alter table public\.rate_limits enable row level security/i);
-    assert.match(sql, /public = false/i);
-    assert.match(sql, /char_length\(trim\(recipient_name\)\) between 1 and 80/i);
-    assert.match(sql, /char_length\(message\) <= 500/i);
-    assert.match(sql, /pg_column_size\(theme\) <= 2048/i);
-    assert.match(sql, /pg_column_size\(animation_config\) <= 2048/i);
-    assert.match(sql, /create trigger trg_enforce_experience_workflow/i);
-    assert.match(sql, /create trigger trg_enforce_creator_quotas/i);
-    assert.match(sql, /set search_path = ''/i);
-    assert.match(sql, /e\.status = 'published'/i);
-    assert.match(sql, /e\.revoked_at is null/i);
-    assert.match(sql, /Authenticated users can delete their experience photos/i);
-    assert.equal(/create policy "Authenticated users can upload experience photos"/i.test(sql), false);
-  }
+test('database schema enforces RLS, private storage, triggers, quotas, CHECK constraints, and excludes reward_transactions', () => {
+  const sql = readRel('supabase/schema.sql');
+  assert.match(sql, /alter table public\.experiences enable row level security/i);
+  assert.match(sql, /alter table public\.rate_limits enable row level security/i);
+  assert.match(sql, /public = false/i);
+  assert.match(sql, /char_length\(trim\(recipient_name\)\) between 1 and 80/i);
+  assert.match(sql, /char_length\(message\) <= 500/i);
+  assert.match(sql, /pg_column_size\(theme\) <= 2048/i);
+  assert.match(sql, /pg_column_size\(animation_config\) <= 2048/i);
+  assert.match(sql, /create trigger trg_enforce_experience_workflow/i);
+  assert.match(sql, /create trigger trg_enforce_creator_quotas/i);
+  assert.match(sql, /set search_path = ''/i);
+  assert.match(sql, /e\.status = 'published'/i);
+  assert.match(sql, /e\.revoked_at is null/i);
+  assert.match(sql, /Authenticated users can delete their experience photos/i);
+  assert.equal(/create policy "Authenticated users can upload experience photos"/i.test(sql), false);
+  assert.equal(/reward_transactions/i.test(sql), false);
 });
 
 test('vercel.json includes restrictive CSP, HSTS, X-Frame-Options, and security headers', () => {
@@ -62,13 +65,14 @@ test('vercel.json includes restrictive CSP, HSTS, X-Frame-Options, and security 
   assert.match(csp, /frame-ancestors 'none'/);
   assert.equal(/script-src[^;]*'unsafe-inline'/.test(csp), false);
   assert.equal(/script-src[^;]*'unsafe-eval'/.test(csp), false);
+  assert.equal(/googlesyndication|doubleclick/i.test(csp), false);
 
   assert.match(headerMap.get('strict-transport-security') || '', /max-age=31536000/);
   assert.equal(headerMap.get('x-content-type-options'), 'nosniff');
   assert.equal(headerMap.get('x-frame-options'), 'DENY');
 });
 
-test('edge functions avoid cross-boundary imports and implement explicit CORS preflight headers', () => {
+test('edge functions avoid cross-boundary imports, exclude obsolete ad functions, and implement CORS preflight headers', () => {
   const sharedUpload = readRel('supabase/functions/_shared/uploadValidation.ts');
   assert.equal(/\.\.\/\.\.\/\.\.\//.test(sharedUpload), false);
 
@@ -78,13 +82,22 @@ test('edge functions avoid cross-boundary imports and implement explicit CORS pr
   assert.match(sharedSupabase, /Vary:\s*'Origin'/);
   assert.match(sharedSupabase, /status:\s*200/);
 
-  const uploadFn = readRel('supabase/functions/upload-experience-photo/index.ts');
-  assert.match(uploadFn, /ALLOWED_METHODS\s*=\s*'POST, OPTIONS'/);
-  assert.match(uploadFn, /corsPreflightResponse\(req,\s*ALLOWED_METHODS\)/);
-  assert.match(uploadFn, /jsonResponse\(req,\s*status,\s*body,\s*ALLOWED_METHODS\)/);
+  assert.equal(fs.existsSync(path.join(ROOT, 'supabase/functions/create-reward-session')), false);
+  assert.equal(fs.existsSync(path.join(ROOT, 'supabase/functions/gam-ssv-callback')), false);
 
-  const manageFn = readRel('supabase/functions/manage-gift/index.ts');
-  assert.match(manageFn, /ALLOWED_METHODS\s*=\s*'POST, OPTIONS'/);
-  assert.match(manageFn, /corsPreflightResponse\(req,\s*ALLOWED_METHODS\)/);
-  assert.match(manageFn, /jsonResponse\(req,\s*status,\s*body,\s*ALLOWED_METHODS\)/);
+  for (const fnPath of [
+    'supabase/functions/upload-experience-photo/index.ts',
+    'supabase/functions/manage-gift/index.ts',
+    'supabase/functions/publish-gift/index.ts',
+  ]) {
+    const fnSrc = readRel(fnPath);
+    assert.match(fnSrc, /ALLOWED_METHODS\s*=\s*'POST, OPTIONS'/);
+    assert.match(fnSrc, /corsPreflightResponse\(req,\s*ALLOWED_METHODS\)/);
+    assert.match(fnSrc, /jsonResponse\(req,\s*status,\s*body,\s*ALLOWED_METHODS\)/);
+  }
+
+  const getGiftSrc = readRel('supabase/functions/get-gift/index.ts');
+  assert.match(getGiftSrc, /ALLOWED_METHODS\s*=\s*'GET, OPTIONS'/);
+  assert.match(getGiftSrc, /corsPreflightResponse\(req,\s*ALLOWED_METHODS\)/);
+  assert.match(getGiftSrc, /jsonResponse\(req,\s*status,\s*body,\s*ALLOWED_METHODS\)/);
 });
