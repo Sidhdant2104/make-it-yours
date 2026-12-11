@@ -1,8 +1,30 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Link, Route, Routes, useParams } from 'react-router-dom';
 import { motion } from 'framer-motion';
-import { ArrowDown, ArrowLeft, ArrowRight, Check, Copy, ExternalLink, ImagePlus, Share2 } from 'lucide-react';
-import { copyToClipboard, findGift, listGifts, type Gift } from './data';
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  Ban,
+  Check,
+  Copy,
+  ExternalLink,
+  ImagePlus,
+  LogOut,
+  Share2,
+  Trash2,
+} from 'lucide-react';
+import {
+  copyToClipboard,
+  deleteGift,
+  findCreatorGift,
+  findGift,
+  listGifts,
+  revokeGift,
+  type Gift,
+} from './data';
+import { AuthProvider, useAuth } from './AuthContext';
+import { ForgotPasswordPage, LoginPage, ProtectedRoute, ResetPasswordPage, SignupPage } from './AuthPages';
 import BloomingFlowers from './BloomingFlowers';
 import AbstractHeroVisual from './AbstractHeroVisual';
 
@@ -19,6 +41,7 @@ function Brand() {
 }
 
 function Header() {
+  const { user, signOut } = useAuth();
   return (
     <header className="topbar">
       <Brand />
@@ -28,9 +51,23 @@ function Header() {
           Create a gift <span className="nav-arrow">↗</span>
         </Link>
       </nav>
-      <Link to="/dashboard" className="nav-dash">
-        My gifts <ArrowRight size={14} />
-      </Link>
+      <div className="nav-auth">
+        {user ? (
+          <>
+            <Link to="/dashboard" className="nav-dash">
+              My gifts <ArrowRight size={14} />
+            </Link>
+            <button type="button" className="nav-signout" onClick={() => void signOut()} title={user.email || 'Sign out'}>
+              <LogOut size={13} />
+              <span>Sign out</span>
+            </button>
+          </>
+        ) : (
+          <Link to="/login" className="nav-dash">
+            Sign in <ArrowRight size={14} />
+          </Link>
+        )}
+      </div>
     </header>
   );
 }
@@ -170,7 +207,7 @@ function Landing() {
           <div>
             <span>03</span>
             <h3>Send their link</h3>
-            <p>Share a private permanent link on WhatsApp or anywhere else. No sign-up needed.</p>
+            <p>Unlock and share a private permanent link on WhatsApp or anywhere else. No recipient sign-up needed.</p>
           </div>
         </div>
         <Link to="/create" className="button button-outline">
@@ -270,9 +307,9 @@ function Experience({ gift, preview = false }: { gift: Gift; preview?: boolean }
       <main className={`experience ${settled ? 'is-settled' : ''} ${started ? 'is-started' : ''}`}>
         {preview && (
           <div className="preview-banner">
-            <span>YOUR EXPERIENCE IS READY</span>
-            <Link to="/create">
-              <ArrowLeft size={13} /> Create another
+            <span>CREATOR DRAFT PREVIEW</span>
+            <Link to={`/create?draft=${encodeURIComponent(gift.id)}`}>
+              <ArrowLeft size={13} /> Return to studio
             </Link>
           </div>
         )}
@@ -345,16 +382,18 @@ function Experience({ gift, preview = false }: { gift: Gift; preview?: boolean }
             </Link>
           </div>
 
-          <div className="share-actions">
-            <button type="button" className="experience-share" onClick={() => void share()} aria-label="Share this moment">
-              {copied ? <Check size={14} /> : <Share2 size={14} />}
-              <span>{copied ? 'LINK COPIED' : 'SHARE THIS MOMENT'}</span>
-            </button>
-            <a className="experience-share whatsapp-share" href={whatsapp} target="_blank" rel="noreferrer">
-              <span>SEND ON WHATSAPP</span>
-              <ArrowRight size={13} />
-            </a>
-          </div>
+          {!preview && (
+            <div className="share-actions">
+              <button type="button" className="experience-share" onClick={() => void share()} aria-label="Share this moment">
+                {copied ? <Check size={14} /> : <Share2 size={14} />}
+                <span>{copied ? 'LINK COPIED' : 'SHARE THIS MOMENT'}</span>
+              </button>
+              <a className="experience-share whatsapp-share" href={whatsapp} target="_blank" rel="noreferrer">
+                <span>SEND ON WHATSAPP</span>
+                <ArrowRight size={13} />
+              </a>
+            </div>
+          )}
         </motion.footer>
       </main>
     </div>
@@ -363,17 +402,19 @@ function Experience({ gift, preview = false }: { gift: Gift; preview?: boolean }
 
 function Preview() {
   const params = new URLSearchParams(location.search);
+  const id = params.get('id') || '';
   const slug = params.get('slug') || '';
   const [gift, setGift] = useState<Gift>();
   const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
     setLoaded(false);
-    findGift(slug)
+    const loader = id ? findCreatorGift(id) : findGift(slug);
+    loader
       .then(setGift)
       .catch(() => setGift(undefined))
       .finally(() => setLoaded(true));
-  }, [slug]);
+  }, [id, slug]);
 
   if (!loaded) {
     return (
@@ -394,7 +435,7 @@ function Preview() {
       </main>
     );
   }
-  return <Experience key={gift.slug} gift={gift} preview />;
+  return <Experience key={gift.id} gift={gift} preview />;
 }
 
 function Recipient() {
@@ -439,7 +480,7 @@ function Recipient() {
       <main className="empty-state">
         <ImagePlus size={26} />
         <h1>This little portrait could not be found.</h1>
-        <p>It may have been removed or the link might be incomplete.</p>
+        <p>It may have been revoked, removed, or the link might be incomplete.</p>
         <Link to="/" className="button button-outline">
           Back to Solenne
         </Link>
@@ -450,18 +491,26 @@ function Recipient() {
 }
 
 function Dashboard() {
+  const { user } = useAuth();
   const [items, setItems] = useState<Gift[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [copied, setCopied] = useState('');
+  const [confirmAction, setConfirmAction] = useState<{ id: string; type: 'revoke' | 'delete' } | null>(null);
+  const [busyId, setBusyId] = useState('');
 
-  useEffect(() => {
+  const refresh = useCallback(() => {
     setLoading(true);
+    setError('');
     listGifts()
       .then(setItems)
       .catch(e => setError(e instanceof Error ? e.message : 'Could not load your gifts.'))
       .finally(() => setLoading(false));
   }, []);
+
+  useEffect(() => {
+    refresh();
+  }, [refresh]);
 
   const copy = async (slug: string) => {
     const ok = await copyToClipboard(`${window.location.origin}/e/${slug}`);
@@ -471,21 +520,42 @@ function Dashboard() {
     }
   };
 
+  const handleConfirm = async (id: string, type: 'revoke' | 'delete') => {
+    setBusyId(id);
+    setError('');
+    try {
+      if (type === 'revoke') {
+        await revokeGift(id);
+        setItems(prev => prev.map(item => (item.id === id ? { ...item, status: 'revoked' } : item)));
+      } else {
+        await deleteGift(id);
+        setItems(prev => prev.filter(item => item.id !== id));
+      }
+      setConfirmAction(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Action could not be completed.');
+    } finally {
+      setBusyId('');
+    }
+  };
+
   return (
     <main className="dashboard">
       <div className="dashboard-head">
         <div>
-          <div className="section-kicker">YOUR LITTLE WORLDS</div>
+          <div className="section-kicker">YOUR LITTLE WORLDS · {user?.email?.toUpperCase()}</div>
           <h1>
             Gifts you’ve <em>made.</em>
           </h1>
-          <p>Every personalized portrait, saved with its private link.</p>
+          <p>Manage drafts, publish links, revoke access, or permanently delete uploaded photos.</p>
         </div>
         <Link to="/create" className="button button-gold">
           Make another <ArrowRight size={14} />
         </Link>
       </div>
+
       {error && <p className="form-error">{error}</p>}
+
       {loading ? (
         <div className="dashboard-empty">
           <span className="empty-star">✳</span>
@@ -502,30 +572,87 @@ function Dashboard() {
         </div>
       ) : (
         <div className="gift-list">
-          {items.map(g => (
-            <article key={g.id} className="gift-row">
-              <div className="gift-icon">
-                <ImagePlus size={19} />
-              </div>
-              <div className="gift-meta">
-                <span>MADE FOR {g.recipient.toUpperCase()}</span>
-                <h2>A portrait in light</h2>
-                <p>
-                  {new Date(g.createdAt).toLocaleDateString()} · {g.message || 'With love, always'}
-                </p>
-              </div>
-              <div className="gift-actions">
-                <button type="button" onClick={() => void copy(g.slug)} className="icon-action">
-                  {copied === g.slug ? <Check size={15} /> : <Copy size={15} />}
-                  <span>{copied === g.slug ? 'Copied' : 'Copy link'}</span>
-                </button>
-                <Link className="icon-action" to={`/e/${g.slug}`}>
-                  <ExternalLink size={15} />
-                  <span>Open</span>
-                </Link>
-              </div>
-            </article>
-          ))}
+          {items.map(g => {
+            const isConfirming = confirmAction?.id === g.id;
+            const isBusy = busyId === g.id;
+            return (
+              <article key={g.id} className="gift-row">
+                <div className="gift-icon">
+                  <ImagePlus size={19} />
+                </div>
+                <div className="gift-meta">
+                  <div className="gift-meta-top">
+                    <span>MADE FOR {g.recipient.toUpperCase()}</span>
+                    <em className={`gift-status status-${g.status}`}>{g.status.replace('_', ' ').toUpperCase()}</em>
+                  </div>
+                  <h2>A portrait in light</h2>
+                  <p>
+                    {new Date(g.createdAt).toLocaleDateString()} · {g.message || 'With love, always'}
+                  </p>
+                </div>
+                <div className="gift-actions">
+                  {isConfirming ? (
+                    <div className="confirm-inline">
+                      <span>{confirmAction.type === 'delete' ? 'Delete permanently?' : 'Revoke public link?'}</span>
+                      <button
+                        type="button"
+                        className="icon-action danger"
+                        disabled={isBusy}
+                        onClick={() => void handleConfirm(g.id, confirmAction.type)}
+                      >
+                        {isBusy ? 'Working…' : 'Confirm'}
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-action"
+                        disabled={isBusy}
+                        onClick={() => setConfirmAction(null)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      {g.status === 'published' && (
+                        <>
+                          <button type="button" onClick={() => void copy(g.slug)} className="icon-action">
+                            {copied === g.slug ? <Check size={15} /> : <Copy size={15} />}
+                            <span>{copied === g.slug ? 'Copied' : 'Copy link'}</span>
+                          </button>
+                          <Link className="icon-action" to={`/e/${g.slug}`}>
+                            <ExternalLink size={15} />
+                            <span>Open</span>
+                          </Link>
+                          <button
+                            type="button"
+                            className="icon-action"
+                            onClick={() => setConfirmAction({ id: g.id, type: 'revoke' })}
+                          >
+                            <Ban size={14} />
+                            <span>Revoke</span>
+                          </button>
+                        </>
+                      )}
+                      {(g.status === 'draft' || g.status === 'pending_reward' || g.status === 'reward_verified') && (
+                        <Link className="icon-action" to={`/create?draft=${encodeURIComponent(g.id)}`}>
+                          <ExternalLink size={15} />
+                          <span>Resume</span>
+                        </Link>
+                      )}
+                      <button
+                        type="button"
+                        className="icon-action danger"
+                        onClick={() => setConfirmAction({ id: g.id, type: 'delete' })}
+                      >
+                        <Trash2 size={14} />
+                        <span>Delete</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              </article>
+            );
+          })}
         </div>
       )}
       <Footer />
@@ -547,45 +674,67 @@ function NotFound() {
 
 export default function App() {
   return (
-    <Suspense
-      fallback={
-        <main className="experience">
-          <span className="canvas-loading">assembling the portrait</span>
-        </main>
-      }
-    >
-      <Routes>
-        <Route
-          path="/"
-          element={
-            <>
-              <Header />
-              <Landing />
-            </>
-          }
-        />
-        <Route path="/create" element={<Create />} />
-        <Route path="/preview" element={<Preview />} />
-        <Route path="/e/:slug" element={<Recipient />} />
-        <Route
-          path="/dashboard"
-          element={
-            <>
-              <Header />
-              <Dashboard />
-            </>
-          }
-        />
-        <Route
-          path="*"
-          element={
-            <>
-              <Header />
-              <NotFound />
-            </>
-          }
-        />
-      </Routes>
-    </Suspense>
+    <AuthProvider>
+      <Suspense
+        fallback={
+          <main className="experience">
+            <span className="canvas-loading">assembling the portrait</span>
+          </main>
+        }
+      >
+        <Routes>
+          <Route
+            path="/"
+            element={
+              <>
+                <Header />
+                <Landing />
+              </>
+            }
+          />
+          <Route path="/login" element={<LoginPage />} />
+          <Route path="/signup" element={<SignupPage />} />
+          <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+          <Route path="/reset-password" element={<ResetPasswordPage />} />
+          <Route
+            path="/create"
+            element={
+              <ProtectedRoute>
+                <Create />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/preview"
+            element={
+              <ProtectedRoute>
+                <Preview />
+              </ProtectedRoute>
+            }
+          />
+          <Route path="/e/:slug" element={<Recipient />} />
+          <Route
+            path="/dashboard"
+            element={
+              <ProtectedRoute>
+                <>
+                  <Header />
+                  <Dashboard />
+                </>
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="*"
+            element={
+              <>
+                <Header />
+                <NotFound />
+              </>
+            }
+          />
+        </Routes>
+      </Suspense>
+    </AuthProvider>
   );
 }

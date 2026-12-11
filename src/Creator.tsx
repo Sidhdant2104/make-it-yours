@@ -1,5 +1,5 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
   ArrowRight,
@@ -8,15 +8,23 @@ import {
   ExternalLink,
   ImagePlus,
   Monitor,
+  Play,
   RotateCcw,
   Share2,
   Smartphone,
   Sparkles,
 } from 'lucide-react';
-import { copyToClipboard, createGift, slugify, type Gift } from './data';
+import {
+  copyToClipboard,
+  findCreatorGift,
+  saveDraftGift,
+  uploadValidatedPhoto,
+} from './data';
+import { MAX_PRE_CROP_BYTES, MAX_UPLOAD_BYTES, validateImageBinary } from './uploadSecurity';
 import DustPortrait from './DustPortrait';
 import BloomingFlowers from './BloomingFlowers';
 import PhotoCropper, { defaultCrop, exportCroppedCanvas, type CropState } from './PhotoCropper';
+import RewardedAdModal from './RewardedAdModal';
 
 const STEP_NAMES = ['Photograph', 'Personalize', 'Preview', 'Share'];
 
@@ -40,12 +48,16 @@ function cropSignature(rawPhoto: string, crop: CropState) {
 export default function Creator() {
   const fileRef = useRef<HTMLInputElement>(null);
   const previewRef = useRef<HTMLElement>(null);
+  const [searchParams] = useSearchParams();
+  const resumeDraftId = searchParams.get('draft') || '';
 
   const [step, setStep] = useState(0);
   const [rawPhoto, setRawPhoto] = useState('');
   const [crop, setCrop] = useState<CropState>(defaultCrop);
   const [cutoutPhoto, setCutoutPhoto] = useState('');
   const [cutoutSig, setCutoutSig] = useState('');
+  const [storagePath, setStoragePath] = useState('');
+  const [draftId, setDraftId] = useState('');
 
   const [recipient, setRecipient] = useState('');
   const [message, setMessage] = useState('');
@@ -53,6 +65,7 @@ export default function Creator() {
 
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [loadingDraft, setLoadingDraft] = useState(false);
   const [error, setError] = useState('');
   const [draggingFile, setDraggingFile] = useState(false);
 
@@ -60,44 +73,90 @@ export default function Creator() {
   const [replay, setReplay] = useState(0);
   const [bloomActive, setBloomActive] = useState(false);
 
+  const [adModalOpen, setAdModalOpen] = useState(false);
   const [createdSlug, setCreatedSlug] = useState('');
   const [copied, setCopied] = useState(false);
 
   const currentSig = useMemo(() => (rawPhoto ? cropSignature(rawPhoto, crop) : ''), [rawPhoto, crop]);
-  const hasFreshCutout = Boolean(cutoutPhoto && cutoutSig === currentSig);
+  const hasFreshCutout = Boolean(cutoutPhoto && storagePath && (!rawPhoto || cutoutSig === currentSig));
   const shareUrl = createdSlug ? `${window.location.origin}/e/${createdSlug}` : '';
+
+  useEffect(() => {
+    if (!resumeDraftId) return;
+    let active = true;
+    setLoadingDraft(true);
+    setError('');
+    findCreatorGift(resumeDraftId)
+      .then(gift => {
+        if (!active || !gift) return;
+        setDraftId(gift.id);
+        setRecipient(gift.recipient);
+        setMessage(gift.message);
+        setSender(gift.sender || '');
+        if (gift.storagePath) setStoragePath(gift.storagePath);
+        if (gift.photo) {
+          setCutoutPhoto(gift.photo);
+          setCutoutSig('resumed');
+        }
+        if (gift.status === 'published') {
+          setCreatedSlug(gift.slug);
+          setStep(3);
+        } else if (gift.photo && gift.recipient && gift.message) {
+          setStep(2);
+        }
+      })
+      .catch(e => {
+        if (active) setError(e instanceof Error ? e.message : 'Could not load your saved draft.');
+      })
+      .finally(() => {
+        if (active) setLoadingDraft(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [resumeDraftId]);
 
   const ingestFile = (file?: File) => {
     if (!file) return;
-    const looksLikeImage = file.type.startsWith('image/') || /\.(jpe?g|png|webp|gif|avif|bmp)$/i.test(file.name);
-    if (!looksLikeImage) {
-      setError('Please choose a JPG, PNG, or WebP photograph.');
-      return;
-    }
-    if (file.size > 15 * 1024 * 1024) {
-      setError('Please choose an image under 15 MB.');
-      return;
-    }
     setError('');
     setCreatedSlug('');
-    const reader = new FileReader();
-    reader.onerror = () => setError('Could not read this photograph. Please choose another.');
-    reader.onload = () => {
-      setRawPhoto(String(reader.result));
-      setCrop(defaultCrop);
-      setCutoutPhoto('');
-      setCutoutSig('');
-    };
-    reader.readAsDataURL(file);
+    void (async () => {
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const validation = validateImageBinary(bytes, {
+          declaredMime: file.type || undefined,
+          maxBytes: MAX_PRE_CROP_BYTES,
+          requireDimensions: true,
+        });
+        if (!validation.ok) {
+          setError(validation.reason);
+          return;
+        }
+        const safeBlob = new Blob([bytes], { type: validation.mime });
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onerror = () => reject(new Error('Could not read this photograph.'));
+          reader.onload = () => resolve(String(reader.result));
+          reader.readAsDataURL(safeBlob);
+        });
+        setRawPhoto(dataUrl);
+        setCrop(defaultCrop);
+        setCutoutPhoto('');
+        setCutoutSig('');
+        setStoragePath('');
+      } catch {
+        setError('Could not read this photograph. Please choose a valid JPEG, PNG, or WebP file.');
+      }
+    })();
   };
 
-  const prepareCutout = async (): Promise<string | undefined> => {
+  const prepareAndUploadCutout = async (): Promise<{ dataUrl: string; path: string } | undefined> => {
+    if (hasFreshCutout) {
+      return { dataUrl: cutoutPhoto, path: storagePath };
+    }
     if (!rawPhoto) {
       setError('Upload a photograph to continue.');
       return undefined;
-    }
-    if (cutoutPhoto && cutoutSig === currentSig) {
-      return cutoutPhoto;
     }
     setBusy(true);
     setError('');
@@ -105,21 +164,38 @@ export default function Creator() {
       const croppedCanvas = await exportCroppedCanvas(rawPhoto, crop, 1280);
       const { createForegroundPng } = await import('./portraitSegmentation');
       const cutoutBlob = await createForegroundPng(croppedCanvas);
+
+      const cutoutBytes = new Uint8Array(await cutoutBlob.arrayBuffer());
+      const check = validateImageBinary(cutoutBytes, {
+        declaredMime: cutoutBlob.type || 'image/webp',
+        maxBytes: MAX_UPLOAD_BYTES,
+        requireDimensions: true,
+      });
+      if (!check.ok) {
+        setError(check.reason);
+        return undefined;
+      }
+
+      const uploaded = await uploadValidatedPhoto(cutoutBlob, `portrait.${check.ext}`);
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result));
         reader.onerror = () => reject(new Error('Could not prepare the portrait image.'));
         reader.readAsDataURL(cutoutBlob);
       });
+
       setCutoutPhoto(dataUrl);
       setCutoutSig(currentSig);
-      return dataUrl;
+      setStoragePath(uploaded.storagePath);
+      return { dataUrl, path: uploaded.storagePath };
     } catch (e) {
-      setError(
-        e instanceof Error && /foreground|subject/i.test(e.message)
-          ? 'Could not isolate the subject. Try a clear photo with one person.'
-          : 'Could not prepare the photograph. Check your connection and try again.',
-      );
+      if (e instanceof Error && /foreground|subject/i.test(e.message)) {
+        setError('Could not isolate the subject. Try a clear photo with one person.');
+      } else if (e instanceof Error && e.message) {
+        setError(e.message);
+      } else {
+        setError('Could not prepare the photograph. Check your connection and try again.');
+      }
       return undefined;
     } finally {
       setBusy(false);
@@ -127,20 +203,55 @@ export default function Creator() {
   };
 
   const handleContinueFromPhoto = async () => {
-    const ready = await prepareCutout();
+    const ready = await prepareAndUploadCutout();
     if (ready) setStep(1);
   };
 
-  const handleGeneratePreview = () => {
+  const saveCurrentDraft = async (resolvedStoragePath: string): Promise<string | undefined> => {
+    setSaving(true);
+    setError('');
+    try {
+      const saved = await saveDraftGift({
+        id: draftId || undefined,
+        recipient: recipient.trim(),
+        message: message.trim(),
+        sender: sender.trim() || undefined,
+        storagePath: resolvedStoragePath,
+      });
+      setDraftId(saved.id);
+      return saved.id;
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not save your draft. Please try again.');
+      return undefined;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleGeneratePreview = async () => {
     setError('');
     if (!recipient.trim()) {
       setError("Enter the recipient's name to personalize their gift.");
+      return;
+    }
+    if (recipient.trim().length > 80) {
+      setError('Recipient name must be 80 characters or fewer.');
       return;
     }
     if (!message.trim()) {
       setError('Write a heartfelt message to accompany their portrait.');
       return;
     }
+    if (message.trim().length > 500) {
+      setError('Message must be 500 characters or fewer.');
+      return;
+    }
+    const ready = await prepareAndUploadCutout();
+    if (!ready) return;
+
+    const savedId = await saveCurrentDraft(ready.path);
+    if (!savedId) return;
+
     setBloomActive(false);
     setReplay(n => n + 1);
     setStep(2);
@@ -151,9 +262,9 @@ export default function Creator() {
     }
   };
 
-  const handleCreateAndShare = async () => {
-    const readyPhoto = await prepareCutout();
-    if (!readyPhoto) {
+  const handleUnlockShareLink = async () => {
+    const ready = await prepareAndUploadCutout();
+    if (!ready) {
       setStep(0);
       return;
     }
@@ -162,28 +273,9 @@ export default function Creator() {
       setError('Please complete the recipient name and message.');
       return;
     }
-
-    setSaving(true);
-    setError('');
-    try {
-      const slug = slugify(recipient);
-      const gift: Gift = {
-        id: crypto.randomUUID(),
-        slug,
-        recipient: recipient.trim(),
-        message: message.trim(),
-        sender: sender.trim() || undefined,
-        photo: readyPhoto,
-        createdAt: new Date().toISOString(),
-      };
-      await createGift(gift);
-      setCreatedSlug(slug);
-      setStep(3);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not save your gift. Please try again.');
-    } finally {
-      setSaving(false);
-    }
+    const savedId = draftId || (await saveCurrentDraft(ready.path));
+    if (!savedId) return;
+    setAdModalOpen(true);
   };
 
   const handleReplay = () => {
@@ -235,22 +327,34 @@ export default function Creator() {
     setCrop(defaultCrop);
     setCutoutPhoto('');
     setCutoutSig('');
+    setStoragePath('');
+    setDraftId('');
     setRecipient('');
     setMessage('');
     setSender('');
     setCreatedSlug('');
     setError('');
     setBloomActive(false);
+    setAdModalOpen(false);
     if (fileRef.current) fileRef.current.value = '';
   };
 
   const canJumpToStep = (target: number) => {
+    if (createdSlug) return target === 3;
     if (target === 0) return true;
     if (target === 1) return hasFreshCutout;
-    if (target === 2) return Boolean(hasFreshCutout && recipient.trim() && message.trim());
+    if (target === 2) return Boolean(hasFreshCutout && draftId && recipient.trim() && message.trim());
     if (target === 3) return Boolean(createdSlug);
     return false;
   };
+
+  if (loadingDraft) {
+    return (
+      <main className="experience">
+        <span className="canvas-loading">loading your draft</span>
+      </main>
+    );
+  }
 
   return (
     <main className="studio-page creator-page">
@@ -285,7 +389,7 @@ export default function Creator() {
           <p className="studio-intro">
             {step === 3
               ? 'Send this private link to open their portrait and blooming flowers.'
-              : 'Upload a photograph, write a heartfelt note, and send a moment made just for them.'}
+              : 'Upload a photograph, write a heartfelt note, preview, and unlock their private link.'}
           </p>
 
           <nav className="creator-steps creator-steps-4" aria-label="Creation steps">
@@ -317,13 +421,13 @@ export default function Creator() {
               <div className="creator-panel-head">
                 <span className="step-kicker">STEP 01</span>
                 <h2>Upload a photograph.</h2>
-                <p>Choose a portrait of someone you love. Drag to reposition or zoom if needed.</p>
+                <p>Choose a JPEG, PNG, or WebP portrait (max 5 MB uploaded). Drag to reposition or zoom if needed.</p>
               </div>
 
               <input
                 ref={fileRef}
                 type="file"
-                accept="image/*"
+                accept="image/jpeg,image/png,image/webp"
                 hidden
                 onChange={e => {
                   ingestFile(e.target.files?.[0]);
@@ -358,7 +462,7 @@ export default function Creator() {
                     <ImagePlus size={20} />
                   </span>
                   <strong>Drop a photograph here</strong>
-                  <span>or tap to choose · JPG, PNG, WebP</span>
+                  <span>or tap to choose · JPEG, PNG, WebP only</span>
                   <span className="upload-pick">Choose photograph</span>
                 </div>
               ) : (
@@ -379,7 +483,7 @@ export default function Creator() {
 
               {busy && (
                 <div className="upload-busy-bar" role="status">
-                  <span>Isolating the subject for their portrait…</span>
+                  <span>Validating &amp; securing your portrait…</span>
                   <i className="upload-progress">
                     <b />
                   </i>
@@ -388,7 +492,7 @@ export default function Creator() {
 
               <div className="creator-tip">
                 <span>GOOD TO KNOW</span>
-                <p>One clear face and shoulders in soft light creates the sharpest portrait.</p>
+                <p>Photographs are stored privately and shared only via short-lived signed URLs inside published gifts.</p>
               </div>
             </section>
           )}
@@ -406,7 +510,7 @@ export default function Creator() {
                 <span>RECIPIENT’S NAME</span>
                 <input
                   value={recipient}
-                  maxLength={40}
+                  maxLength={80}
                   onChange={e => {
                     setRecipient(e.target.value);
                     setCreatedSlug('');
@@ -459,7 +563,7 @@ export default function Creator() {
                 <span>HEARTFELT MESSAGE</span>
                 <textarea
                   value={message}
-                  maxLength={240}
+                  maxLength={500}
                   onChange={e => {
                     setMessage(e.target.value);
                     setCreatedSlug('');
@@ -467,7 +571,7 @@ export default function Creator() {
                   placeholder="Write your own words, or tap a curated note above to customize…"
                   rows={4}
                 />
-                <small>{message.length} / 240</small>
+                <small>{message.length} / 500</small>
               </label>
 
               <label className="creator-field">
@@ -513,13 +617,13 @@ export default function Creator() {
               </div>
 
               <div className="creator-tip">
-                <span>READY TO SEND</span>
-                <p>When it feels just right, create a permanent private link to share with {recipient.trim() || 'them'}.</p>
+                <span>NEXT STEP · UNLOCK YOUR LINK</span>
+                <p>Watch a short ad to unlock your shareable link for {recipient.trim() || 'them'}.</p>
               </div>
             </section>
           )}
 
-          {/* STEP 4 — CREATE & SHARE */}
+          {/* STEP 4 — VERIFIED & SHARE */}
           {step === 3 && (
             <section className="creator-panel share-panel">
               <div className="creator-panel-head">
@@ -597,8 +701,13 @@ export default function Creator() {
               )}
 
               {step === 1 && (
-                <button type="button" className="button button-gold" onClick={handleGeneratePreview}>
-                  Generate experience <ArrowRight size={15} />
+                <button
+                  type="button"
+                  className="button button-gold"
+                  disabled={saving || busy}
+                  onClick={() => void handleGeneratePreview()}
+                >
+                  {saving ? 'Saving draft…' : 'Preview gift'} <ArrowRight size={15} />
                 </button>
               )}
 
@@ -607,16 +716,16 @@ export default function Creator() {
                   type="button"
                   className="button button-gold"
                   disabled={saving || busy || !cutoutPhoto}
-                  onClick={() => void handleCreateAndShare()}
+                  onClick={() => void handleUnlockShareLink()}
                 >
-                  {saving ? 'Creating private link…' : 'Create & get share link'} <ArrowRight size={15} />
+                  <Play size={14} /> {saving ? 'Saving draft…' : 'Generate Shareable Link'}
                 </button>
               )}
             </div>
           )}
 
           <p className="privacy-note">
-            <span className="privacy-dot" /> Private by default. Only people with this link can open the experience.
+            <span className="privacy-dot" /> Private by default. Drafts stay hidden until verified and published.
           </p>
         </section>
 
@@ -642,7 +751,7 @@ export default function Creator() {
                     className="creator-live-portrait"
                   />
                 </>
-              ) : rawPhoto ? (
+              ) : rawPhoto || cutoutPhoto ? (
                 <div className="draft-photo-stage">
                   <img
                     src={hasFreshCutout ? cutoutPhoto : rawPhoto}
@@ -677,12 +786,24 @@ export default function Creator() {
             <span>{step >= 2 ? '✳' : '01'}</span>
             <p>
               {step >= 2
-                ? 'As the portrait gathers from light, flowers grow from buds and bloom petal by petal on both sides.'
+                ? 'As the portrait gathers from light, flowers bloom organically on both sides.'
                 : 'Your recipient opens straight into the experience with no account or app required.'}
             </p>
           </div>
         </aside>
       </div>
+
+      <RewardedAdModal
+        open={adModalOpen}
+        experienceId={draftId}
+        recipientName={recipient.trim() || 'someone special'}
+        onClose={() => setAdModalOpen(false)}
+        onPublished={slug => {
+          setAdModalOpen(false);
+          setCreatedSlug(slug);
+          setStep(3);
+        }}
+      />
     </main>
   );
 }

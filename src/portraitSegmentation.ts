@@ -1,6 +1,6 @@
 import { FaceLandmarker, FilesetResolver, ImageSegmenter } from '@mediapipe/tasks-vision';
 
-const VISION_WASM = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.17/wasm';
+const VISION_WASM = '/mediapipe/wasm';
 const SELFIE_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
 let segmenterPromise: Promise<ImageSegmenter> | undefined;
 let faceLandmarkerPromise: Promise<FaceLandmarker> | undefined;

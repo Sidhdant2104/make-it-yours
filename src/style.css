@@ -94,6 +94,27 @@ button {
 .nav-dash svg {
   color: var(--gold);
 }
+.nav-auth {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+.nav-signout {
+  background: transparent;
+  border: 1px solid rgba(255, 242, 214, 0.16);
+  padding: 6px 10px;
+  font-size: 11px;
+  color: #b7b0a0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: border-color 0.2s, color 0.2s;
+}
+.nav-signout:hover {
+  border-color: var(--gold);
+  color: var(--cream);
+}
 
 .footer {
   border-top: 1px solid var(--line);
@@ -1565,10 +1586,32 @@ p {
 .gift-meta {
   min-width: 0;
 }
-.gift-meta > span {
+.gift-meta-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.gift-meta-top > span {
   font: 8px var(--mono);
   letter-spacing: 0.1em;
   color: #bea35f;
+}
+.gift-status {
+  font: 7.5px var(--mono);
+  font-style: normal;
+  letter-spacing: 0.1em;
+  padding: 2px 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #a9a292;
+}
+.gift-status.status-published {
+  border-color: rgba(137, 161, 123, 0.45);
+  color: #b2cea2;
+}
+.gift-status.status-revoked {
+  border-color: rgba(223, 130, 111, 0.45);
+  color: #e49786;
 }
 .gift-meta h2 {
   font: 20px var(--serif);
@@ -1588,6 +1631,8 @@ p {
   margin-left: auto;
   display: flex;
   gap: 14px;
+  align-items: center;
+  flex-wrap: wrap;
 }
 .icon-action {
   background: transparent;
@@ -1601,6 +1646,203 @@ p {
 }
 .icon-action:hover {
   color: var(--gold);
+}
+.icon-action.danger:hover {
+  color: #f0a291;
+}
+.confirm-inline {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border: 1px solid rgba(223, 130, 111, 0.35);
+  background: rgba(164, 66, 55, 0.1);
+  font-size: 10px;
+  color: #f2c0b5;
+}
+
+/* Auth & Rewarded Ad Modal */
+.auth-page {
+  display: flex;
+  flex-direction: column;
+}
+.auth-card {
+  width: min(440px, 92%);
+  margin: 56px auto 72px;
+  padding: 34px 32px;
+  border: 1px solid var(--line);
+  background: rgba(14, 15, 20, 0.85);
+}
+.auth-card h1 {
+  font: 400 clamp(32px, 4vw, 42px) / 1.1 var(--serif);
+  margin: 14px 0 10px;
+}
+.auth-card h1 em {
+  color: #e6c679;
+}
+.auth-google-btn {
+  width: 100%;
+  margin-top: 6px;
+}
+.google-mark {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1px solid rgba(246, 196, 83, 0.45);
+  display: grid;
+  place-items: center;
+  font: 10px var(--mono);
+  color: var(--gold);
+}
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 18px 0;
+  color: #716e66;
+  font: 8px var(--mono);
+  letter-spacing: 0.12em;
+}
+.auth-divider:before,
+.auth-divider:after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+.auth-submit {
+  width: 100%;
+  margin-top: 8px;
+}
+.auth-links {
+  margin-top: 18px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.auth-success {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 0 6px;
+  color: #e6dcc3;
+}
+.auth-success svg {
+  color: var(--gold);
+}
+.auth-success h2 {
+  font: 400 22px var(--serif);
+  margin: 0;
+}
+.auth-success p {
+  font-size: 12px;
+  color: #9e998e;
+  line-height: 1.65;
+  margin: 0;
+}
+.turnstile-wrap {
+  margin: 10px 0 14px;
+}
+
+.ad-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: rgba(4, 5, 8, 0.84);
+  backdrop-filter: blur(8px);
+  display: grid;
+  place-items: center;
+  padding: 20px;
+}
+.ad-modal {
+  position: relative;
+  width: min(460px, 100%);
+  padding: 30px 28px;
+  border: 1px solid rgba(246, 196, 83, 0.34);
+  background: #0c0d12;
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.8);
+}
+.ad-modal-close {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  color: #a6a094;
+  cursor: pointer;
+}
+.ad-modal-close:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.ad-modal h2 {
+  font: 400 24px / 1.25 var(--serif);
+  margin: 10px 0 10px;
+  color: var(--cream);
+}
+.ad-modal-desc {
+  font-size: 12px;
+  line-height: 1.7;
+  color: #9f9b92;
+  margin: 0 0 18px;
+}
+.ad-progress-steps {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  margin-bottom: 18px;
+  font: 7.5px var(--mono);
+  letter-spacing: 0.08em;
+  color: #69665e;
+}
+.ad-progress-steps span {
+  padding: 7px 6px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  text-align: center;
+}
+.ad-progress-steps span.done {
+  border-color: rgba(246, 196, 83, 0.45);
+  color: #e8cf86;
+  background: rgba(246, 196, 83, 0.06);
+}
+.ad-status-box {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 12px;
+  margin-bottom: 16px;
+  border: 1px solid rgba(246, 196, 83, 0.25);
+  background: rgba(246, 196, 83, 0.05);
+  color: #e8d8af;
+  font-size: 11px;
+}
+.ad-status-box svg {
+  color: var(--gold);
+  flex-shrink: 0;
+}
+.ad-error-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.ad-error-box svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.ad-modal-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ad-modal-actions .button {
+  width: 100%;
 }
 .dashboard .footer {
   margin: 70px -12vw 0;
@@ -1688,6 +1930,16 @@ p {
   }
   .nav-dash {
     font-size: 10px;
+  }
+  .nav-auth {
+    gap: 10px;
+  }
+  .nav-signout span {
+    display: none;
+  }
+  .auth-card {
+    margin: 28px auto 48px;
+    padding: 24px 20px;
   }
   .hero {
     padding: 62px 24px 40px;

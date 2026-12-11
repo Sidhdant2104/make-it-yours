@@ -1,5 +1,8 @@
 import { createClient } from '@supabase/supabase-js';
 
+export type GiftStatus = 'draft' | 'pending_reward' | 'reward_verified' | 'published' | 'revoked';
+export type RewardStatus = 'none' | 'pending' | 'verified' | 'consumed' | 'failed';
+
 export type Gift = {
   id: string;
   slug: string;
@@ -7,40 +10,45 @@ export type Gift = {
   message: string;
   sender?: string;
   photo?: string;
+  storagePath?: string;
+  status: GiftStatus;
+  rewardStatus: RewardStatus;
   createdAt: string;
 };
 
-const KEY = 'solenne.experiences.v1';
-const url = import.meta.env.VITE_SUPABASE_URL;
-const anon = import.meta.env.VITE_SUPABASE_ANON_KEY;
-export const remoteEnabled = Boolean(url && anon);
-const supabase = remoteEnabled ? createClient(url!, anon!) : null;
-
-export const readGifts = (): Gift[] => {
-  try {
-    const raw = JSON.parse(localStorage.getItem(KEY) || '[]');
-    return Array.isArray(raw) ? raw : [];
-  } catch {
-    return [];
-  }
+export type RewardSession = {
+  transactionId: string;
+  transactionNonce: string;
+  adUnitPath: string;
+  customData: string;
+  expiresAt: string;
 };
 
-export const saveGift = (gift: Gift) => {
-  const next = [gift, ...readGifts().filter(item => item.slug !== gift.slug)];
-  try {
-    localStorage.setItem(KEY, JSON.stringify(next));
-  } catch {
-    // Keep at least the newest experience if localStorage approaches browser quota.
-    localStorage.setItem(KEY, JSON.stringify([gift]));
+const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
+const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
+export const remoteEnabled = Boolean(supabaseUrl && supabaseAnonKey);
+
+export const supabase = remoteEnabled
+  ? createClient(supabaseUrl!, supabaseAnonKey!, {
+      auth: {
+        persistSession: true,
+        autoRefreshToken: true,
+        detectSessionInUrl: true,
+      },
+    })
+  : null;
+
+export const UUID_ANY_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export class ApiError extends Error {
+  code?: string;
+  status?: number;
+  constructor(message: string, options?: { code?: string; status?: number }) {
+    super(message);
+    this.code = options?.code;
+    this.status = options?.status;
   }
-  return gift;
-};
-
-export const getGift = (slug: string) => readGifts().find(x => x.slug === slug);
-
-// Share URLs are bearer tokens. Keep them independent from recipient names and
-// generate them with the browser's cryptographically secure random source.
-export const slugify = (_name: string) => crypto.randomUUID();
+}
 
 export async function copyToClipboard(text: string): Promise<boolean> {
   if (!text) return false;
@@ -68,152 +76,266 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
-async function ownerContext() {
-  if (!supabase) throw new Error('Supabase is not configured.');
-  let {
+function requireConfiguredClient() {
+  if (!supabase || !supabaseUrl || !supabaseAnonKey) {
+    throw new ApiError('Application service is not configured. Please contact support.', {
+      code: 'CONFIG_MISSING',
+    });
+  }
+  return { client: supabase, baseUrl: supabaseUrl, anonKey: supabaseAnonKey };
+}
+
+async function requireAuthenticatedToken() {
+  const { client, baseUrl, anonKey } = requireConfiguredClient();
+  const {
     data: { session },
     error,
-  } = await supabase.auth.getSession();
-  if (error) throw error;
-  if (!session) {
-    const result = await supabase.auth.signInAnonymously();
-    if (result.error) throw result.error;
-    session = result.data.session;
+  } = await client.auth.getSession();
+  if (error || !session) {
+    throw new ApiError('Please sign in to continue.', { status: 401 });
   }
-  if (!session) {
-    throw new Error('Could not start a private creator session. Enable anonymous sign-ins in Supabase Auth.');
-  }
-  let {
+  const {
     data: { user },
     error: userError,
-  } = await supabase.auth.getUser();
-  if (userError) {
-    // Recover cleanly if a stored anonymous session was invalidated or deleted server-side.
-    const wasAnon = Boolean((session.user as typeof session.user & { is_anonymous?: boolean })?.is_anonymous);
-    if (wasAnon) {
-      await supabase.auth.signOut().catch(() => {});
-      const refreshed = await supabase.auth.signInAnonymously();
-      if (refreshed.error || !refreshed.data.session) throw userError;
-      user = refreshed.data.session.user;
-    } else {
-      throw userError;
-    }
+  } = await client.auth.getUser();
+  if (userError || !user) {
+    await client.auth.signOut().catch(() => {});
+    throw new ApiError('Your session has expired. Please sign in again.', { status: 401 });
   }
-  const activeUser = user || session.user;
-  return {
-    id: activeUser.id,
-    isAnonymous: Boolean((activeUser as typeof activeUser & { is_anonymous?: boolean }).is_anonymous),
-  };
+  const isAnon = Boolean((user as typeof user & { is_anonymous?: boolean }).is_anonymous);
+  if (isAnon) {
+    await client.auth.signOut().catch(() => {});
+    throw new ApiError('Please sign in with an email or Google account.', { status: 403 });
+  }
+  return { client, baseUrl, anonKey, user, accessToken: session.access_token };
 }
 
-function reportSupabaseFailure(table: string, operation: string, userId: string, error: unknown): never {
-  const detail = error as { code?: string; statusCode?: string; message?: string; details?: string; hint?: string };
-  console.error('[Supabase] write failed', {
-    table,
-    operation,
-    userId,
-    code: detail?.code || detail?.statusCode,
-    message: detail?.message || String(error),
-    details: detail?.details,
-    hint: detail?.hint,
+function sanitizeUserError(error: unknown, fallback: string): ApiError {
+  if (error instanceof ApiError) return error;
+  const rawMsg = typeof (error as { message?: unknown })?.message === 'string' ? (error as { message: string }).message : '';
+  if (/quota|limit|maximum/i.test(rawMsg)) {
+    return new ApiError(rawMsg);
+  }
+  if (/jwt|expired|not authenticated|session/i.test(rawMsg)) {
+    return new ApiError('Your session has expired. Please sign in again.', { status: 401 });
+  }
+  return new ApiError(fallback);
+}
+
+async function invokeEdgeJson<T>(
+  fnName: string,
+  options: { method?: 'GET' | 'POST'; body?: unknown; authRequired?: boolean; query?: string },
+): Promise<T> {
+  const { baseUrl, anonKey } = requireConfiguredClient();
+  const headers: Record<string, string> = {
+    apikey: anonKey,
+  };
+  if (options.authRequired !== false) {
+    const auth = await requireAuthenticatedToken();
+    headers.Authorization = `Bearer ${auth.accessToken}`;
+  }
+  if (options.body !== undefined && !(options.body instanceof FormData)) {
+    headers['Content-Type'] = 'application/json';
+  }
+
+  const qs = options.query ? `?${options.query}` : '';
+  const response = await fetch(`${baseUrl}/functions/v1/${fnName}${qs}`, {
+    method: options.method ?? 'POST',
+    headers,
+    body:
+      options.body === undefined
+        ? undefined
+        : options.body instanceof FormData
+          ? options.body
+          : JSON.stringify(options.body),
   });
-  throw new Error(`${operation} on ${table} failed: ${detail?.message || String(error)}`);
-}
 
-export async function createGift(gift: Gift) {
-  if (!supabase) return saveGift(gift);
-  const creator = await ownerContext();
-  let photoUrl: string | undefined;
-
-  if (gift.photo) {
-    const blob = await (await fetch(gift.photo)).blob();
-    const ext = blob.type === 'image/png' ? 'png' : blob.type === 'image/webp' ? 'webp' : 'jpg';
-    const path = `${creator.id}/${gift.slug}.${ext}`;
-    const { error: uploadError } = await supabase.storage
-      .from('experience-photos')
-      .upload(path, blob, { upsert: true, contentType: blob.type || 'image/webp' });
-    if (uploadError) reportSupabaseFailure('storage.objects', 'UPSERT', creator.id, uploadError);
-    photoUrl = supabase.storage.from('experience-photos').getPublicUrl(path).data.publicUrl;
+  const payload = (await response.json().catch(() => ({}))) as { error?: string; code?: string } & T;
+  if (!response.ok) {
+    throw new ApiError(payload.error || 'Request could not be completed. Please try again.', {
+      code: payload.code,
+      status: response.status,
+    });
   }
-
-  const sender = gift.sender?.trim() || '';
-  const payload = {
-    slug: gift.slug,
-    creator_id: creator.id,
-    recipient_name: gift.recipient.trim(),
-    message: gift.message.trim(),
-    template_id: 'dust-portrait',
-    theme: {
-      accent: '#f6c453',
-      sender,
-    },
-    uploaded_image_url: photoUrl,
-    animation_config: {
-      animation: 'living-portrait',
-      flowers: 'symmetrical-bloom',
-      sender,
-    },
-    is_public: true,
-  };
-
-  const { error } = await supabase.from('experiences').insert(payload);
-  if (error) reportSupabaseFailure('public.experiences', 'INSERT', creator.id, error);
-  return { ...gift, photo: photoUrl || gift.photo };
+  return payload;
 }
 
-function fromRow(r: any): Gift {
-  const theme = r.theme || {};
-  const anim = r.animation_config || {};
+function fromRow(r: Record<string, unknown>): Gift {
+  const theme = (r.theme as Record<string, unknown> | null) || {};
+  const anim = (r.animation_config as Record<string, unknown> | null) || {};
   const sender =
     typeof theme.sender === 'string' && theme.sender.trim()
       ? theme.sender.trim()
       : typeof anim.sender === 'string' && anim.sender.trim()
         ? anim.sender.trim()
         : undefined;
-  const message =
-    typeof r.message === 'string' && r.message.trim()
-      ? r.message.trim()
-      : typeof theme.closing === 'string'
-        ? theme.closing.trim()
-        : '';
+  const message = typeof r.message === 'string' ? r.message.trim() : '';
 
   return {
-    id: r.id,
-    slug: r.slug,
-    recipient: r.recipient_name,
+    id: String(r.id || ''),
+    slug: String(r.slug || ''),
+    recipient: String(r.recipient_name || ''),
     message,
     sender,
-    photo: r.uploaded_image_url,
-    createdAt: r.created_at,
+    storagePath: typeof r.storage_path === 'string' ? r.storage_path : undefined,
+    status: (typeof r.status === 'string' ? r.status : 'draft') as GiftStatus,
+    rewardStatus: (typeof r.reward_status === 'string' ? r.reward_status : 'none') as RewardStatus,
+    createdAt: String(r.created_at || ''),
   };
 }
 
-const UUID_SLUG_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
-export async function findGift(slug: string) {
-  if (!slug) return undefined;
-  if (!supabase) return getGift(slug);
-  if (!UUID_SLUG_RE.test(slug)) return undefined;
-  const { data, error } = await supabase.rpc('get_public_experience', { p_slug: slug });
-  if (error) throw error;
-  const row = Array.isArray(data) ? data[0] : data;
-  return row ? fromRow(row) : undefined;
+export async function uploadValidatedPhoto(blob: Blob, filename: string): Promise<{ storagePath: string }> {
+  const form = new FormData();
+  form.append('file', blob, filename);
+  return invokeEdgeJson<{ storagePath: string }>('upload-experience-photo', {
+    method: 'POST',
+    body: form,
+    authRequired: true,
+  });
 }
 
-export async function listGifts() {
-  if (!supabase) return readGifts();
-  const {
-    data: { session },
-    error: sessionError,
-  } = await supabase.auth.getSession();
-  if (sessionError) throw sessionError;
-  if (!session) return [];
-  const creator = await ownerContext();
-  const { data, error } = await supabase
+export async function saveDraftGift(input: {
+  id?: string;
+  recipient: string;
+  message: string;
+  sender?: string;
+  storagePath: string;
+}): Promise<Gift> {
+  const { client, user } = await requireAuthenticatedToken();
+  const sender = input.sender?.trim() || '';
+  const recipientName = input.recipient.trim();
+  const message = input.message.trim();
+
+  if (input.id && UUID_ANY_RE.test(input.id)) {
+    const { data, error } = await client
+      .from('experiences')
+      .update({
+        recipient_name: recipientName,
+        message,
+        storage_path: input.storagePath,
+        theme: { accent: '#f6c453', sender },
+        animation_config: { animation: 'living-portrait', flowers: 'symmetrical-bloom', sender },
+        status: 'draft',
+      })
+      .eq('id', input.id)
+      .eq('creator_id', user.id)
+      .select('id, slug, recipient_name, message, theme, storage_path, status, reward_status, created_at')
+      .single();
+
+    if (error || !data) {
+      throw sanitizeUserError(error, 'Could not update your gift draft. Please try again.');
+    }
+    return fromRow(data as Record<string, unknown>);
+  }
+
+  const draftSlug = crypto.randomUUID();
+  const { data, error } = await client
     .from('experiences')
-    .select('*')
-    .eq('creator_id', creator.id)
+    .insert({
+      slug: draftSlug,
+      creator_id: user.id,
+      recipient_name: recipientName,
+      message,
+      template_id: 'dust-portrait',
+      theme: { accent: '#f6c453', sender },
+      storage_path: input.storagePath,
+      animation_config: { animation: 'living-portrait', flowers: 'symmetrical-bloom', sender },
+      status: 'draft',
+      reward_status: 'none',
+      is_public: false,
+    })
+    .select('id, slug, recipient_name, message, theme, storage_path, status, reward_status, created_at')
+    .single();
+
+  if (error || !data) {
+    throw sanitizeUserError(error, 'Could not save your gift draft. Please try again.');
+  }
+  return fromRow(data as Record<string, unknown>);
+}
+
+export async function createRewardSession(experienceId: string): Promise<RewardSession> {
+  return invokeEdgeJson<RewardSession>('create-reward-session', {
+    method: 'POST',
+    body: { action: 'create', experienceId },
+    authRequired: true,
+  });
+}
+
+export async function checkRewardStatus(
+  experienceId: string,
+  transactionNonce: string,
+): Promise<{ status: RewardStatus | 'expired'; verifiedAt?: string | null }> {
+  return invokeEdgeJson<{ status: RewardStatus | 'expired'; verifiedAt?: string | null }>('create-reward-session', {
+    method: 'POST',
+    body: { action: 'status', experienceId, transactionNonce },
+    authRequired: true,
+  });
+}
+
+export async function publishVerifiedGift(experienceId: string, transactionNonce: string): Promise<{ slug: string }> {
+  return invokeEdgeJson<{ slug: string }>('publish-gift', {
+    method: 'POST',
+    body: { experienceId, transactionNonce },
+    authRequired: true,
+  });
+}
+
+export async function findGift(slug: string): Promise<Gift | undefined> {
+  if (!slug || !UUID_ANY_RE.test(slug)) return undefined;
+  try {
+    const res = await invokeEdgeJson<{ gift?: Gift }>('get-gift', {
+      method: 'GET',
+      authRequired: false,
+      query: `slug=${encodeURIComponent(slug)}`,
+    });
+    return res.gift;
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) return undefined;
+    throw sanitizeUserError(err, 'Could not load this gift experience.');
+  }
+}
+
+export async function findCreatorGift(id: string): Promise<Gift | undefined> {
+  if (!id || !UUID_ANY_RE.test(id)) return undefined;
+  try {
+    const res = await invokeEdgeJson<{ gift?: Gift }>('get-gift', {
+      method: 'GET',
+      authRequired: true,
+      query: `id=${encodeURIComponent(id)}&preview=1`,
+    });
+    return res.gift;
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) return undefined;
+    throw sanitizeUserError(err, 'Could not load your gift preview.');
+  }
+}
+
+export async function listGifts(): Promise<Gift[]> {
+  const { client, user } = await requireAuthenticatedToken();
+  const { data, error } = await client
+    .from('experiences')
+    .select('id, slug, recipient_name, message, theme, storage_path, status, reward_status, created_at')
+    .eq('creator_id', user.id)
     .order('created_at', { ascending: false });
-  if (error) throw error;
-  return (data || []).map(fromRow);
+
+  if (error) {
+    throw sanitizeUserError(error, 'Could not load your gifts.');
+  }
+  return (data || []).map(row => fromRow(row as Record<string, unknown>));
+}
+
+export async function revokeGift(experienceId: string): Promise<void> {
+  await invokeEdgeJson('manage-gift', {
+    method: 'POST',
+    body: { action: 'revoke', experienceId },
+    authRequired: true,
+  });
+}
+
+export async function deleteGift(experienceId: string): Promise<void> {
+  await invokeEdgeJson('manage-gift', {
+    method: 'POST',
+    body: { action: 'delete', experienceId },
+    authRequired: true,
+  });
 }

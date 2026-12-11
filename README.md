@@ -1,6 +1,6 @@
 # Solenne
 
-An immersive digital gifting experience built with React, Vite, TypeScript, Framer Motion, MediaPipe Vision, and Supabase.
+An authenticated digital gifting experience built with React, Vite, TypeScript, WebGL ASCII shaders, MediaPipe Vision, and Supabase.
 
 ## Run locally
 
@@ -9,23 +9,51 @@ npm install
 npm run dev
 ```
 
-With no Supabase environment variables, gifts are stored in this browser's `localStorage`. This mode is useful for trying the creator, preview, and dashboard on one device; a local-only gift link is not available to other devices.
+## Security & Backend Setup (Required)
 
-## Enable cross-device sharing
+Solenne fails closed when Supabase is not configured. Creators must sign in with an email/password or Google account; recipients open published `/e/:slug` gifts without an account.
 
-1. Create a Supabase project and enable anonymous sign-ins under **Authentication → Providers**.
-2. Run [`supabase/schema.sql`](supabase/schema.sql) in the Supabase SQL editor.
-3. Copy `.env.example` to `.env.local` and set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY`.
-4. Restart Vite. New gifts and photos will be saved to Supabase and public `/e/:slug` links will load on other devices.
+### 1. Supabase Database & Private Storage
 
-The app uses anonymous Supabase Auth sessions for creator ownership. Creator rows can only be read by their owner; recipient links use opaque, cryptographically random tokens resolved through a single-row database function. Photo uploads are limited to 5 MB and uploads are restricted to the creator's folder. Photo files are delivered from a public bucket, so anyone who obtains a photo URL can fetch that image. Before opening anonymous creation to the public, configure CAPTCHA under Supabase Auth → Protection; otherwise automated visitors can create sessions and consume storage or database quota.
+1. Create a Supabase project.
+2. Under **Authentication → Providers**, disable anonymous sign-ins and enable **Email** (and optionally **Google OAuth** with your Google Client ID/Secret and redirect URL `https://<your-domain>/create`).
+3. Under **Authentication → Protection**, enable **Cloudflare Turnstile CAPTCHA** and set `VITE_TURNSTILE_SITE_KEY` in `.env.local` / Vercel.
+4. Run [`supabase/schema.sql`](supabase/schema.sql) (or [`supabase/migrations/20261211_security_hardening_and_ads.sql`](supabase/migrations/20261211_security_hardening_and_ads.sql) for existing deployments) in the Supabase SQL Editor.
 
-## Routes
+### 2. Deploy Supabase Edge Functions & Secrets
 
-- `/` landing page and interactive living dust portrait preview
-- `/create` creator studio with live preview
-- `/preview?slug=…` private creator preview
-- `/e/:slug` public recipient experience
-- `/dashboard` experiences created in this browser or Supabase session
+Deploy the backend functions in `supabase/functions/`:
+- `upload-experience-photo` (validates magic bytes, dimensions, MIME type, and per-user quotas before writing to private `experience-photos`)
+- `create-reward-session` (issues unique nonces bound to authenticated creator + draft)
+- `gam-ssv-callback` (verifies Google Ad Manager / AdMob ECDSA-SHA256 SSV callbacks idempotently)
+- `publish-gift` (consumes verified reward transaction and publishes UUID v4 slug)
+- `get-gift` (returns published gifts and short-lived 15-minute signed photo URLs)
+- `manage-gift` (creator-owned gift revocation and permanent deletion of rows + storage objects)
 
-`supabase/schema.sql` contains the experiences table, owner-only row-level policies, token-based lookup function, and image bucket setup. If the project was initialized with an earlier schema, run `supabase/security-hardening.sql` to rotate old gift links and remove broad public listing access. Social metadata is updated client-side for the recipient experience; production social crawlers that do not execute JavaScript will see the static metadata in `index.html`.
+Set server-only secrets in Supabase (`supabase secrets set`):
+- `GAM_REWARDED_AD_UNIT_PATH` (e.g. `/1234567/solenne_rewarded_unlock`)
+- `ALLOWED_ORIGIN` (your Vercel production origin, e.g. `https://solenne.vercel.app`)
+
+### 3. Google Ad Manager Rewarded Ads
+
+1. Create a Rewarded Ad unit in Google Ad Manager and configure Server-Side Verification (SSV) pointing to:
+   `https://<project>.supabase.co/functions/v1/gam-ssv-callback`
+2. Set `VITE_GAM_AD_UNIT_PATH` in `.env.local` and Vercel environment variables, and `GAM_REWARDED_AD_UNIT_PATH` in Supabase Edge Function secrets.
+3. Link generation stays locked until the backend verifies the SSV callback signature and updates `reward_transactions`.
+
+### 4. Frontend Environment Variables (`.env.local` / Vercel)
+
+Copy `.env.example` to `.env.local` and set:
+- `VITE_SUPABASE_URL`
+- `VITE_SUPABASE_ANON_KEY`
+- `VITE_TURNSTILE_SITE_KEY` (optional, required if Supabase Auth CAPTCHA is enabled)
+- `VITE_GAM_AD_UNIT_PATH`
+
+Never place `SUPABASE_SERVICE_ROLE_KEY` in any `VITE_*` variable or client file.
+
+## Testing
+
+```sh
+npm test
+npm run build
+```

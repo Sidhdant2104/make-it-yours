@@ -1,0 +1,69 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+
+function readRel(rel: string): string {
+  return fs.readFileSync(path.join(ROOT, rel), 'utf8');
+}
+
+test('frontend source contains no service_role key, anonymous auth, or localStorage photo storage', () => {
+  const srcDir = path.join(ROOT, 'src');
+  const files = fs.readdirSync(srcDir).filter(f => f.endsWith('.ts') || f.endsWith('.tsx'));
+
+  for (const file of files) {
+    const content = fs.readFileSync(path.join(srcDir, file), 'utf8');
+    assert.equal(/service_role/i.test(content), false, `Found service_role reference in src/${file}`);
+    assert.equal(/signInAnonymously/i.test(content), false, `Found signInAnonymously in src/${file}`);
+    assert.equal(/solenne\.experiences\.v1/i.test(content), false, `Found insecure localStorage key in src/${file}`);
+    assert.equal(/cdn\.jsdelivr\.net/i.test(content), false, `Found external jsdelivr CDN in src/${file}`);
+  }
+});
+
+test('self-hosted MediaPipe WASM files exist in public/mediapipe/wasm', () => {
+  const wasmDir = path.join(ROOT, 'public/mediapipe/wasm');
+  assert.equal(fs.existsSync(path.join(wasmDir, 'vision_wasm_internal.js')), true);
+  assert.equal(fs.existsSync(path.join(wasmDir, 'vision_wasm_internal.wasm')), true);
+});
+
+test('database schema and migration enforce RLS, private storage, triggers, quotas, and CHECK constraints', () => {
+  for (const sqlPath of ['supabase/schema.sql', 'supabase/migrations/20261211_security_hardening_and_ads.sql']) {
+    const sql = readRel(sqlPath);
+    assert.match(sql, /alter table public\.experiences enable row level security/i);
+    assert.match(sql, /alter table public\.reward_transactions enable row level security/i);
+    assert.match(sql, /alter table public\.rate_limits enable row level security/i);
+    assert.match(sql, /public = false/i);
+    assert.match(sql, /char_length\(trim\(recipient_name\)\) between 1 and 80/i);
+    assert.match(sql, /char_length\(message\) <= 500/i);
+    assert.match(sql, /pg_column_size\(theme\) <= 2048/i);
+    assert.match(sql, /pg_column_size\(animation_config\) <= 2048/i);
+    assert.match(sql, /create trigger trg_enforce_experience_workflow/i);
+    assert.match(sql, /create trigger trg_enforce_creator_quotas/i);
+    assert.match(sql, /set search_path = ''/i);
+    assert.match(sql, /e\.status = 'published'/i);
+    assert.match(sql, /e\.revoked_at is null/i);
+    assert.match(sql, /Authenticated users can delete their experience photos/i);
+    assert.equal(/create policy "Authenticated users can upload experience photos"/i.test(sql), false);
+  }
+});
+
+test('vercel.json includes restrictive CSP, HSTS, X-Frame-Options, and security headers', () => {
+  const raw = readRel('vercel.json');
+  const parsed = JSON.parse(raw) as {
+    headers: Array<{ headers: Array<{ key: string; value: string }> }>;
+  };
+  const headerMap = new Map(parsed.headers[0].headers.map(h => [h.key.toLowerCase(), h.value]));
+
+  const csp = headerMap.get('content-security-policy') || '';
+  assert.match(csp, /default-src 'self'/);
+  assert.match(csp, /object-src 'none'/);
+  assert.match(csp, /frame-ancestors 'none'/);
+  assert.equal(/script-src[^;]*'unsafe-inline'/.test(csp), false);
+  assert.equal(/script-src[^;]*'unsafe-eval'/.test(csp), false);
+
+  assert.match(headerMap.get('strict-transport-security') || '', /max-age=31536000/);
+  assert.equal(headerMap.get('x-content-type-options'), 'nosniff');
+  assert.equal(headerMap.get('x-frame-options'), 'DENY');
+});
