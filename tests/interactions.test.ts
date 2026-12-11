@@ -9,26 +9,32 @@ function readRel(rel: string): string {
   return fs.readFileSync(path.join(ROOT, rel), 'utf8');
 }
 
-test('DustPortrait implements particle scroll depth, facial clarity preservation, tap ripple, and mobile touch safety', () => {
+test('DustPortrait implements a real per-pixel particle physics system with square pixels, scatter, click burst, and reformation', () => {
   const src = readRel('src/DustPortrait.tsx');
 
-  // Matching vertex/fragment shader declarations for tap ripple and facial clarity
-  assert.match(src, /uniform vec4 u_tap;/);
-  assert.match(src, /varying float v_faceLift;/);
-  assert.match(src, /varying float v_glow;/);
-  assert.match(src, /gl\.uniform4f\(gl\.getUniformLocation\(pProg, 'u_tap'\), tapX, tapY, tapRadius, tapStrength\)/);
+  // Real SoA per-pixel state (position, velocity, target home position)
+  assert.match(src, /px:\s*Float32Array;/);
+  assert.match(src, /py:\s*Float32Array;/);
+  assert.match(src, /vx:\s*Float32Array;/);
+  assert.match(src, /vy:\s*Float32Array;/);
+  assert.match(src, /tx:\s*Float32Array;/);
+  assert.match(src, /ty:\s*Float32Array;/);
 
-  // Scroll expansion scales by layered depth while preserving facial pixel clarity
-  assert.match(src, /float layerDepth = mix\(1\.18, 0\.34, a_flags\.x\)/);
-  assert.match(src, /gl_PointSize = u_pointSize \* \(1\.0 \+ u_scroll \* 0\.09\);/);
+  // Crisp square pixel rendering in both WebGL and Canvas2D fallback
+  assert.match(src, /float box = max\(d\.x, d\.y\);/);
+  assert.match(src, /ctx2d\.fillRect\(px\[i\] - half, py\[i\] - half, sz, sz\);/);
 
-  // Canvas2D fallback mirrors scroll, cursor, and tap physics rather than rendering statically
-  assert.match(src, /const renderFallback2D =[\s\S]*smoothScroll[\s\S]*cursorPresence[\s\S]*tapStrength/);
+  // Continuous cursor/touch repulsion, click/tap explosion bursts, and damped spring return
+  assert.match(src, /const queueBurst =/);
+  assert.match(src, /const stiffness =/);
+  assert.match(src, /let ax = \(restX - x\) \* stiffness - curVx \* damping;/);
+  assert.match(src, /gl\.bufferSubData\(gl\.ARRAY_BUFFER, 0, system\.livePos\);/);
 
-  // Mobile pan-y scroll compatibility: no setPointerCapture hijack and pointercancel handled
+  // Mobile finger touch + pan-y scroll safety
   assert.equal(/setPointerCapture/.test(src), false);
   assert.match(src, /onPointerCancel=\{release\}/);
   assert.match(src, /window\.addEventListener\('pointerdown', onWindowPointerDown/);
+  assert.match(src, /window\.addEventListener\('pointerup', onWindowPointerUp/);
   assert.match(src, /window\.addEventListener\('pointercancel', onWindowPointerCancel/);
 });
 

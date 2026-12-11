@@ -1,66 +1,99 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { subscribeFrame } from './animationLoop';
-import { getGlyphAtlas, getOrderedGlyphs } from './glyphAtlas';
 import { readPortraitPixels, type FaceMotionData } from './portraitSegmentation';
 
 type PortraitPixels = { image: ImageData; face?: FaceMotionData };
-type Cell = {
+
+type PixelSystem = {
+  count: number;
+  pixelSize: number;
+  cellStep: number;
+  // Static rest & metadata arrays
+  tx: Float32Array;
+  ty: Float32Array;
+  startX: Float32Array;
+  startY: Float32Array;
+  tone: Float32Array;
+  alpha: Float32Array;
+  arrival: Float32Array;
+  seed: Float32Array;
+  face: Float32Array;
+  hair: Float32Array;
+  body: Float32Array;
+  iris: Float32Array;
+  // Live physics SoA buffers
+  px: Float32Array;
+  py: Float32Array;
+  vx: Float32Array;
+  vy: Float32Array;
+  excite: Float32Array;
+  livePos: Float32Array;
+};
+
+type PointerState = {
   x: number;
   y: number;
-  startX: number;
-  startY: number;
-  glyph: number;
-  alpha: number;
-  tone: number;
-  arrival: number;
-  seed: number;
-  face: number;
-  hair: number;
-  body: number;
-  iris: number;
+  prevX: number;
+  prevY: number;
+  vx: number;
+  vy: number;
+  active: boolean;
+  isDown: boolean;
 };
-type Pointer = { x: number; y: number; active: boolean; mode: number };
-type WakeNode = { x: number; y: number; vx: number; vy: number; strength: number };
 
-const PIXEL_GLYPHS = " .,:;!'`^~-=+*/\\|()[]{}<>ilItfrxvcz0123456789CLJQOUabdeghknopqsuyXZ#%&@$MW";
-const FLIGHT_SECONDS = 5.4;
-const ASSEMBLY_TOTAL_SECONDS = FLIGHT_SECONDS + 0.78;
-const WAKE_COUNT = 8;
+type ExplosionBurst = {
+  x: number;
+  y: number;
+  strength: number;
+  radius: number;
+};
+
+const FLIGHT_SECONDS = 3.8;
+const SETTLE_SPAN = 0.75;
+const ASSEMBLY_TOTAL_SECONDS = FLIGHT_SECONDS + SETTLE_SPAN;
 
 function clamp(n: number, min = 0, max = 1) {
   return Math.max(min, Math.min(max, n));
 }
+
 function smooth(a: number, b: number, t: number) {
   const n = clamp((t - a) / (b - a));
   return n * n * (3 - 2 * n);
 }
+
 function hash(n: number) {
   const v = Math.sin(n * 127.1 + 311.7) * 43758.5453;
   return v - Math.floor(v);
 }
+
 function reducedMotion() {
   return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
 }
+
 function readLuma(data: Uint8ClampedArray, i: number) {
   return (data[i] * 0.2126 + data[i + 1] * 0.7152 + data[i + 2] * 0.0722) / 255;
 }
 
-function buildCells(
+function buildPixelSystem(
   source: ImageData,
   face: FaceMotionData | undefined,
   draw: { x: number; y: number; width: number; height: number },
-  cellWidth: number,
   mobile: boolean,
-) {
-  const rowHeight = cellWidth * 1.42;
-  let columns = Math.max(2, Math.floor(draw.width / cellWidth));
-  let rows = Math.max(2, Math.floor(draw.height / rowHeight));
-  const maxCells = mobile ? 14000 : 34000;
+): PixelSystem {
+  const baseStep = mobile ? 3.5 : 3.2;
+  let columns = Math.max(8, Math.floor(draw.width / baseStep));
+  let rows = Math.max(8, Math.floor(draw.height / baseStep));
+  const maxCells = mobile ? 5600 : 11800;
   if (columns * rows > maxCells) {
     const scale = Math.sqrt((columns * rows) / maxCells);
-    columns = Math.max(2, Math.floor(columns / scale));
-    rows = Math.max(2, Math.floor(rows / scale));
+    columns = Math.max(8, Math.floor(columns / scale));
+    rows = Math.max(8, Math.floor(rows / scale));
   }
+
+  const cellStep = Math.min(draw.width / columns, draw.height / rows);
+  // Crisp individual square pixels with a subtle micro-gap so pixels read distinctly
+  const pixelSize = Math.max(2.0, cellStep * 0.84);
+
   const { width, height, data } = source;
   const histogram = new Uint32Array(256);
   let opaque = 0;
@@ -83,14 +116,29 @@ function buildCells(
   };
   const low = quantile(0.025);
   const high = Math.max(low + 0.18, quantile(0.975));
-  const cells: Cell[] = [];
+
   const bounds = face?.bounds;
   const faceH = bounds ? Math.max(0.08, bounds.bottom - bounds.top) : 0.3;
   const faceW = bounds ? Math.max(0.08, bounds.right - bounds.left) : 0.26;
   const fx = bounds ? (bounds.left + bounds.right) / 2 : 0.5;
-  const fy = bounds ? (bounds.top + bounds.bottom) / 2 : 0.22;
+  const fy = bounds ? (bounds.top + bounds.bottom) / 2 : 0.24;
   const eyes = face?.irises || [];
 
+  const maxTotal = rows * columns;
+  const txArr = new Float32Array(maxTotal);
+  const tyArr = new Float32Array(maxTotal);
+  const startXArr = new Float32Array(maxTotal);
+  const startYArr = new Float32Array(maxTotal);
+  const toneArr = new Float32Array(maxTotal);
+  const alphaArr = new Float32Array(maxTotal);
+  const arrivalArr = new Float32Array(maxTotal);
+  const seedArr = new Float32Array(maxTotal);
+  const faceArr = new Float32Array(maxTotal);
+  const hairArr = new Float32Array(maxTotal);
+  const bodyArr = new Float32Array(maxTotal);
+  const irisArr = new Float32Array(maxTotal);
+
+  let count = 0;
   for (let row = 0; row < rows; row++) {
     for (let col = 0; col < columns; col++) {
       const nx = (col + 0.5) / columns;
@@ -102,19 +150,17 @@ function buildCells(
       if (alpha < 0.18) continue;
 
       const raw = readLuma(data, i);
-      const left = readLuma(data, (sy * width + Math.max(0, sx - 3)) * 4);
-      const right = readLuma(data, (sy * width + Math.min(width - 1, sx + 3)) * 4);
-      const up = readLuma(data, (Math.max(0, sy - 3) * width + sx) * 4);
-      const down = readLuma(data, (Math.min(height - 1, sy + 3) * width + sx) * 4);
-      const edge = clamp((Math.abs(right - left) + Math.abs(down - up)) * 1.7);
+      const left = readLuma(data, (sy * width + Math.max(0, sx - 2)) * 4);
+      const right = readLuma(data, (sy * width + Math.min(width - 1, sx + 2)) * 4);
+      const up = readLuma(data, (Math.max(0, sy - 2) * width + sx) * 4);
+      const down = readLuma(data, (Math.min(height - 1, sy + 2) * width + sx) * 4);
+      const edge = clamp((Math.abs(right - left) + Math.abs(down - up)) * 1.65);
       const normalized = clamp((raw - low) / (high - low));
-      const tone = clamp(Math.pow(normalized, 0.78) + edge * 0.12);
+      const tone = clamp(Math.pow(normalized, 0.76) + edge * 0.13);
 
-      // Smooth continuous silhouette weights prevent sharp displacement seams between face, hair, neck, and shoulders.
       const faceDx = (nx - fx) / (faceW * 0.62);
       const faceDy = (ny - fy) / (faceH * 0.64);
-      const faceDistSq = faceDx * faceDx + faceDy * faceDy;
-      const faceWeight = Math.exp(-faceDistSq * 0.85);
+      const faceWeight = Math.exp(-(faceDx * faceDx + faceDy * faceDy) * 0.85);
 
       const chinY = fy + faceH * 0.42;
       const headMask = 1 - smooth(chinY - faceH * 0.12, chinY + faceH * 0.48, ny);
@@ -123,9 +169,9 @@ function buildCells(
 
       let order: number;
       if (faceWeight > 0.45) {
-        order = 0.025 + clamp((ny - (fy - faceH * 0.5)) / faceH) * 0.08 + hash(row * columns + col) * 0.07;
+        order = 0.02 + clamp((ny - (fy - faceH * 0.5)) / faceH) * 0.09 + hash(row * columns + col) * 0.06;
       } else if (headMask > 0.45) {
-        order = 0.11 + hash(row * columns + col + 93) * 0.12;
+        order = 0.12 + hash(row * columns + col + 93) * 0.14;
       } else {
         order =
           0.26 +
@@ -138,29 +184,67 @@ function buildCells(
           Math.max(m, Math.exp(-(((nx - eye.x) ** 2 + (ny - eye.y) ** 2) / (2 * Math.max(0.003, eye.radius * 1.7) ** 2)))),
         0,
       );
-      const jitterSeed = row * columns + col;
-      const tx = draw.x + ((col + 0.5) * draw.width) / columns + ((hash(jitterSeed + 701) - 0.5) * draw.width) / columns * 0.18;
-      const ty = draw.y + ((row + 0.5) * draw.height) / rows + ((hash(jitterSeed + 991) - 0.5) * draw.height) / rows * 0.14;
+
+      const targetX = draw.x + ((col + 0.5) * draw.width) / columns;
+      const targetY = draw.y + ((row + 0.5) * draw.height) / rows;
       const angle = hash(row * columns + col + 331) * Math.PI * 2;
-      const radius = (0.28 + hash(row * columns + col + 599) * 0.8) * Math.min(draw.width, draw.height) * 0.44;
-      cells.push({
-        x: tx,
-        y: ty,
-        startX: tx + Math.cos(angle) * radius,
-        startY: ty + Math.sin(angle) * radius,
-        glyph: 0,
-        alpha: alpha * (0.28 + 0.72 * Math.pow(tone, 0.62)),
-        tone,
-        arrival: order,
-        seed: hash(row * columns + col + 11),
-        face: clamp(faceWeight),
-        hair: clamp(hairWeight),
-        body: clamp(bodyWeight),
-        iris: clamp(iris),
-      });
+      const radius = (0.3 + hash(row * columns + col + 599) * 0.85) * Math.min(draw.width, draw.height) * 0.46;
+
+      txArr[count] = targetX;
+      tyArr[count] = targetY;
+      startXArr[count] = targetX + Math.cos(angle) * radius;
+      startYArr[count] = targetY + Math.sin(angle) * radius;
+      toneArr[count] = tone;
+      alphaArr[count] = clamp(alpha * (0.36 + 0.64 * Math.pow(tone, 0.58)) + faceWeight * 0.08 + iris * 0.08);
+      arrivalArr[count] = order;
+      seedArr[count] = hash(row * columns + col + 11);
+      faceArr[count] = clamp(faceWeight);
+      hairArr[count] = clamp(hairWeight);
+      bodyArr[count] = clamp(bodyWeight);
+      irisArr[count] = clamp(iris);
+      count++;
     }
   }
-  return { cells, columns, rows, cellWidth: draw.width / columns, rowHeight: draw.height / rows };
+
+  const tx = txArr.slice(0, count);
+  const ty = tyArr.slice(0, count);
+  const startX = startXArr.slice(0, count);
+  const startY = startYArr.slice(0, count);
+  const px = new Float32Array(startX);
+  const py = new Float32Array(startY);
+  const vx = new Float32Array(count);
+  const vy = new Float32Array(count);
+  const excite = new Float32Array(count);
+  const livePos = new Float32Array(count * 2);
+
+  for (let i = 0; i < count; i++) {
+    livePos[i * 2] = px[i];
+    livePos[i * 2 + 1] = py[i];
+  }
+
+  return {
+    count,
+    pixelSize,
+    cellStep,
+    tx,
+    ty,
+    startX,
+    startY,
+    tone: toneArr.slice(0, count),
+    alpha: alphaArr.slice(0, count),
+    arrival: arrivalArr.slice(0, count),
+    seed: seedArr.slice(0, count),
+    face: faceArr.slice(0, count),
+    hair: hairArr.slice(0, count),
+    body: bodyArr.slice(0, count),
+    iris: irisArr.slice(0, count),
+    px,
+    py,
+    vx,
+    vy,
+    excite,
+    livePos,
+  };
 }
 
 const BG_VERT = `
@@ -184,197 +268,63 @@ void main() {
   vec2 pos = vec2(v_uv.x * u_resolution.x, (1.0 - v_uv.y) * u_resolution.y);
   float minDim = min(u_resolution.x, u_resolution.y);
   float coreDist = length(pos - u_center) / max(1.0, minDim * 0.48);
-  float core = (1.0 - smoothstep(0.0, 1.0, coreDist));
+  float core = 1.0 - smoothstep(0.0, 1.0, coreDist);
   core = core * core * u_openingGlow;
 
-  float cursorDist = length(pos - u_cursor) / 140.0;
-  float cursorHalo = (1.0 - smoothstep(0.0, 1.0, cursorDist));
-  cursorHalo = cursorHalo * cursorHalo * 0.16 * u_presence;
+  float cursorDist = length(pos - u_cursor) / 145.0;
+  float cursorHalo = 1.0 - smoothstep(0.0, 1.0, cursorDist);
+  cursorHalo = cursorHalo * cursorHalo * 0.14 * u_presence;
 
   vec3 gold = vec3(0.965, 0.769, 0.325);
-  vec3 col = gold * (core + cursorHalo);
-  gl_FragColor = vec4(col, 1.0);
+  gl_FragColor = vec4(gold * (core + cursorHalo), 1.0);
 }
 `;
 
-const PARTICLE_VERT = `
+const PIXEL_VERT = `
 precision highp float;
-attribute vec2 a_target;
-attribute vec2 a_start;
-attribute vec4 a_meta;   // arrival, seed, alpha, tone
-attribute vec4 a_flags;  // face, hair, body, iris
-attribute float a_glyph;
+attribute vec2 a_pos;
+attribute vec4 a_style;   // tone, alpha, face, excite
 
 uniform vec2 u_resolution;
-uniform vec2 u_center;
-uniform float u_time;
-uniform float u_flightSeconds;
-uniform float u_totalSeconds;
 uniform float u_pointSize;
-uniform float u_motionOff;
-uniform float u_scroll;
-uniform vec2 u_gaze;
-uniform vec2 u_cursor;
-uniform float u_presence;
-uniform float u_pressMode;
-uniform vec2 u_lean;
-uniform vec4 u_tap;      // x, y, radius, strength
-uniform vec4 u_wake[${WAKE_COUNT}];
 
-varying float v_alpha;
 varying float v_tone;
-varying float v_glyph;
-varying float v_faceLift;
-varying float v_glow;
-
-float smooth01(float a, float b, float x) {
-  float n = clamp((x - a) / (b - a), 0.0, 1.0);
-  return n * n * (3.0 - 2.0 * n);
-}
+varying float v_alpha;
+varying float v_face;
+varying float v_excite;
 
 void main() {
-  float arrival = a_meta.x;
-  float seed = a_meta.y;
-  float baseAlpha = a_meta.z;
-  float tone = a_meta.w;
+  v_tone = a_style.x;
+  v_alpha = a_style.y;
+  v_face = a_style.z;
+  v_excite = a_style.w;
 
-  float progress = clamp(u_time / u_totalSeconds, 0.0, 1.0);
-  float settled = step(u_totalSeconds, u_time);
-
-  float revealAt = arrival * u_flightSeconds;
-  float travel = u_motionOff > 0.5 ? 1.0 : clamp((u_time - revealAt) / 0.78, 0.0, 1.0);
-  float settle = smooth01(0.0, 1.0, travel);
-  float flight = (1.0 - settle) * (1.0 - settled);
-
-  vec2 pos = a_target;
-  if (flight > 0.0001) {
-    float arcX = 0.72 + 0.18 * sin(u_time * 1.8 + seed * 9.0);
-    pos.x += (a_start.x - a_target.x) * flight * arcX;
-    pos.y += (a_start.y - a_target.y) * flight + sin(u_time * 2.2 + seed * 15.0) * flight * 3.0;
-  }
-
-  float liveFactor = (1.0 - u_motionOff) * max(settled, smooth01(0.72, 0.92, progress));
-  if (liveFactor > 0.001) {
-    // Spatially coherent organic breathing & hair wave (no per-pixel random noise tearing)
-    float breathing = a_flags.z * sin(u_time * 0.85) * 0.52;
-    float hairWave = a_flags.y * (
-      sin(u_time * 0.78 + a_target.y * 0.024 + a_target.x * 0.012) * 0.95 +
-      sin(u_time * 0.34 + a_target.x * 0.016) * 0.4
-    );
-    pos.x += (breathing + hairWave + u_gaze.x * 1.45 * a_flags.w) * liveFactor;
-    pos.y += (a_flags.z * cos(u_time * 0.65) * 0.24 + u_gaze.y * 0.85 * a_flags.w) * liveFactor;
-
-    // Subtle unified posture sway connecting head, neck, and shoulders as one silhouette
-    float heightFactor = clamp(1.15 - (a_target.y / max(1.0, u_resolution.y)) * 0.7, 0.35, 1.15);
-    pos += u_lean * heightFactor * liveFactor;
-
-    // Smooth coherent scroll expansion with layered depth & preserved facial clarity
-    if (u_scroll > 0.0005) {
-      vec2 deltaC = a_target - u_center;
-      float layerDepth = mix(1.18, 0.34, a_flags.x) * mix(0.88, 1.24, a_flags.z);
-      float driftAngle = seed * 6.28318 + u_scroll * 2.4;
-      float outerFloat = (1.0 - a_flags.x * 0.85) * smooth01(0.02, 1.0, u_scroll);
-      pos.x += deltaC.x * u_scroll * 0.22 * layerDepth + cos(driftAngle) * outerFloat * 5.2;
-      pos.y += deltaC.y * u_scroll * 0.16 * layerDepth - u_scroll * 14.0 * (layerDepth - 0.52) + sin(driftAngle * 1.15) * outerFloat * 4.2;
-    }
-
-    // Continuous, singularity-free Gaussian force field + coherent wake flow.
-    // Smooth transitions across face/hair/body weights keep adjacent pixels locked together.
-    float regionDamp = mix(1.0, 0.48, a_flags.x);
-    vec2 totalDisp = vec2(0.0);
-    float fieldGlow = 0.0;
-
-    if (u_presence > 0.001) {
-      vec2 d = pos - u_cursor;
-      float dist2 = dot(d, d);
-      float sigma = 88.0;
-      float g = exp(-dist2 / (2.0 * sigma * sigma));
-      float signDir = u_pressMode > 0.5 ? -1.0 : 1.0;
-
-      // Singularity-free gentle ripple: vanishes smoothly to 0 at cursor center so no hole opens
-      vec2 ripple = (d / sigma) * g * 8.6 * signDir;
-      // Coherent wave crest perpendicular + subtle upward lift
-      vec2 swirl = vec2(-d.y, d.x) / sigma * g * 2.4;
-      totalDisp += (ripple + swirl) * u_presence;
-      fieldGlow = max(fieldGlow, g * u_presence * 0.65);
-    }
-
-    if (u_tap.w > 0.002) {
-      vec2 td = pos - u_tap.xy;
-      float tdist = length(td) + 0.001;
-      float ringDelta = tdist - u_tap.z;
-      float ringBand = 46.0;
-      float ringEnv = exp(-(ringDelta * ringDelta) / (2.0 * ringBand * ringBand)) * u_tap.w;
-      vec2 radialDir = td / tdist;
-      vec2 tangentDir = vec2(-radialDir.y, radialDir.x);
-      totalDisp += (radialDir * 7.5 + tangentDir * 1.6) * ringEnv;
-      fieldGlow = max(fieldGlow, ringEnv * 0.9);
-    }
-
-    for (int i = 0; i < ${WAKE_COUNT}; i++) {
-      vec4 wk = u_wake[i];
-      if (wk.w > 0.002) {
-        vec2 wd = pos - wk.xy;
-        float wdist2 = dot(wd, wd);
-        float wsigma = 84.0;
-        float wg = exp(-wdist2 / (2.0 * wsigma * wsigma)) * wk.w;
-        // Coherent directional silk drag along cursor velocity + gentle ripple
-        vec2 flow = wk.zw * 0.013;
-        vec2 wakeRipple = (wd / wsigma) * 3.8;
-        totalDisp += (flow + wakeRipple) * wg;
-      }
-    }
-
-    // Smooth displacement threshold prevents stretching or detaching any silhouette region
-    float maxDisp = mix(11.0, 5.4, a_flags.x);
-    vec2 dampedDisp = totalDisp * regionDamp;
-    float dispLen = length(dampedDisp);
-    if (dispLen > maxDisp) {
-      dampedDisp *= maxDisp / dispLen;
-    }
-    pos += dampedDisp * liveFactor;
-    v_glow = fieldGlow * liveFactor;
-  } else {
-    v_glow = 0.0;
-  }
-
-  float shimmer = u_motionOff > 0.5 ? 1.0 : (0.94 + 0.06 * sin(u_time * 1.65 + seed * 28.0));
-  float scrollFade = mix(1.0, 1.0 - u_scroll * 0.08, a_flags.z) * (1.0 + u_scroll * 0.06 * a_flags.x);
-  float reveal = mix(settle, 1.0, settled);
-  float faceAlphaLift = a_flags.x * 0.09 + a_flags.w * 0.08;
-
-  v_alpha = travel > 0.0 ? clamp((baseAlpha + faceAlphaLift) * shimmer * reveal * scrollFade, 0.0, 1.0) : 0.0;
-  v_tone = tone;
-  v_glyph = a_glyph;
-  v_faceLift = clamp(a_flags.x * 0.7 + a_flags.w * 0.5, 0.0, 1.0);
-
-  vec2 clip = (pos / u_resolution) * 2.0 - 1.0;
+  vec2 clip = (a_pos / u_resolution) * 2.0 - 1.0;
   gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
-  gl_PointSize = u_pointSize * (1.0 + u_scroll * 0.09);
+  gl_PointSize = u_pointSize * (1.0 + v_excite * 0.16);
 }
 `;
 
-const PARTICLE_FRAG = `
+const PIXEL_FRAG = `
 precision mediump float;
-uniform sampler2D u_atlas;
-uniform vec2 u_atlasGrid;
-varying float v_alpha;
 varying float v_tone;
-varying float v_glyph;
-varying float v_faceLift;
-varying float v_glow;
+varying float v_alpha;
+varying float v_face;
+varying float v_excite;
 
 void main() {
   if (v_alpha <= 0.004) discard;
-  float col = mod(v_glyph, u_atlasGrid.x);
-  float row = floor(v_glyph / u_atlasGrid.x);
-  vec2 uv = vec2((col + gl_PointCoord.x) / u_atlasGrid.x, (row + gl_PointCoord.y) / u_atlasGrid.y);
-  float glyphAlpha = texture2D(u_atlas, uv).a;
-  float outAlpha = glyphAlpha * v_alpha;
+  vec2 d = abs(gl_PointCoord - 0.5);
+  float box = max(d.x, d.y);
+  float edge = 1.0 - smoothstep(0.45, 0.5, box);
+  float outAlpha = v_alpha * edge;
   if (outAlpha <= 0.004) discard;
-  float luma = clamp(0.50 + 0.50 * pow(v_tone, 0.68) + v_faceLift * 0.07 + v_glow * 0.08, 0.0, 1.0);
-  vec3 warmTint = mix(vec3(1.0), vec3(1.0, 0.96, 0.87), clamp(v_glow * 0.75 + v_tone * 0.14, 0.0, 0.45));
-  gl_FragColor = vec4(warmTint * luma, outAlpha);
+
+  float luma = clamp(0.48 + 0.52 * pow(v_tone, 0.68) + v_face * 0.07 + v_excite * 0.14, 0.0, 1.0);
+  vec3 ivory = vec3(1.0, 0.968, 0.91);
+  vec3 gold = vec3(0.965, 0.769, 0.325);
+  vec3 color = mix(ivory, gold, clamp(v_excite * 0.72, 0.0, 0.72)) * luma;
+  gl_FragColor = vec4(color, outAlpha);
 }
 `;
 
@@ -433,7 +383,16 @@ export default function DustPortrait({
 }) {
   const host = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const pointer = useRef<Pointer>({ x: -10000, y: -10000, active: false, mode: 0 });
+  const pointer = useRef<PointerState>({
+    x: -10000,
+    y: -10000,
+    prevX: -10000,
+    prevY: -10000,
+    vx: 0,
+    vy: 0,
+    active: false,
+    isDown: false,
+  });
   const callbacks = useRef({ onStart, onComplete, onError });
   callbacks.current = { onStart, onComplete, onError };
   const [portrait, setPortrait] = useState<PortraitPixels>();
@@ -476,11 +435,7 @@ export default function DustPortrait({
     const element = host.current;
     if (!canvas || !element || !portrait) return;
 
-    const glyphs = getOrderedGlyphs(PIXEL_GLYPHS);
-    const atlas = getGlyphAtlas(PIXEL_GLYPHS, 48);
-
-    // Prefer GPU-accelerated WebGL shader rendering; fall back cleanly to Canvas2D glyph sprites if unavailable.
-    const gl = canvas.getContext('webgl', { alpha: false, antialias: true, powerPreference: 'high-performance' });
+    const gl = canvas.getContext('webgl', { alpha: false, antialias: false, powerPreference: 'high-performance' });
     const ctx2d = gl ? null : canvas.getContext('2d', { alpha: false, desynchronized: true });
     if (!gl && !ctx2d) {
       setError(true);
@@ -491,72 +446,35 @@ export default function DustPortrait({
     let bgProg: WebGLProgram | null = null;
     let pProg: WebGLProgram | null = null;
     let quadBuf: WebGLBuffer | null = null;
-    let targetBuf: WebGLBuffer | null = null;
-    let startBuf: WebGLBuffer | null = null;
-    let metaBuf: WebGLBuffer | null = null;
-    let flagsBuf: WebGLBuffer | null = null;
-    let glyphBuf: WebGLBuffer | null = null;
-    let atlasTex: WebGLTexture | null = null;
+    let posBuf: WebGLBuffer | null = null;
+    let styleBuf: WebGLBuffer | null = null;
 
     if (gl) {
       bgProg = linkProgram(gl, BG_VERT, BG_FRAG);
-      pProg = linkProgram(gl, PARTICLE_VERT, PARTICLE_FRAG);
+      pProg = linkProgram(gl, PIXEL_VERT, PIXEL_FRAG);
       if (bgProg && pProg) {
         quadBuf = gl.createBuffer();
         gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-
-        targetBuf = gl.createBuffer();
-        startBuf = gl.createBuffer();
-        metaBuf = gl.createBuffer();
-        flagsBuf = gl.createBuffer();
-        glyphBuf = gl.createBuffer();
-
-        atlasTex = gl.createTexture();
-        gl.bindTexture(gl.TEXTURE_2D, atlasTex);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas.canvas);
+        posBuf = gl.createBuffer();
+        styleBuf = gl.createBuffer();
       }
     }
 
-    const useWebGL = Boolean(gl && bgProg && pProg && quadBuf && targetBuf && atlasTex);
+    const useWebGL = Boolean(gl && bgProg && pProg && quadBuf && posBuf && styleBuf);
 
     const start = performance.now();
     let startCalled = false;
     let completeCalled = false;
-    let frameData: ReturnType<typeof buildCells> | undefined;
-    let cellCount = 0;
+    let system: PixelSystem | undefined;
+    let styleArray = new Float32Array(0);
 
-    // Damped spring & wake physics state (frame-rate independent via dt)
     let gazeX = 0;
     let gazeY = 0;
     let smoothScroll = 0;
     let cursorX = 0;
     let cursorY = 0;
-    let cursorVx = 0;
-    let cursorVy = 0;
     let cursorPresence = 0;
-    let leanX = 0;
-    let leanY = 0;
-    let leanVx = 0;
-    let leanVy = 0;
-    let tapX = 0;
-    let tapY = 0;
-    let tapRadius = 0;
-    let tapStrength = 0;
-    let downX = 0;
-    let downY = 0;
-    let downInside = false;
-    let lastWakeX = -9999;
-    let lastWakeY = -9999;
-    let wakeCursor = 0;
-    let wakeTimer = 0;
-    const wakeNodes: WakeNode[] = Array.from({ length: WAKE_COUNT }, () => ({ x: 0, y: 0, vx: 0, vy: 0, strength: 0 }));
-    const wakeUniform = new Float32Array(WAKE_COUNT * 4);
-
     let centerX = 0;
     let centerY = 0;
     let cssWidth = 0;
@@ -564,65 +482,91 @@ export default function DustPortrait({
     let dpr = 1;
     let staticRendered = false;
 
-    const triggerTap = (x: number, y: number) => {
-      tapX = x;
-      tapY = y;
-      tapRadius = 6;
-      tapStrength = 1;
+    const bursts: ExplosionBurst[] = [];
+    let downClientX = 0;
+    let downClientY = 0;
+    let downInside = false;
+
+    const queueBurst = (x: number, y: number, scale = 1) => {
+      const minDim = Math.min(cssWidth, cssHeight);
+      const radius = Math.max(105, Math.min(210, minDim * 0.34)) * scale;
+      bursts.push({ x, y, strength: 1.0 * scale, radius });
+      if (bursts.length > 4) bursts.shift();
     };
 
     const trackWindowPointer = interactive ?? (!compact && !reduced);
-    const updateFromClient = (clientX: number, clientY: number) => {
+    const updatePointerFromClient = (clientX: number, clientY: number, snapCursor = false) => {
       const rect = canvas.getBoundingClientRect();
       const inside =
-        clientX >= rect.left - 48 &&
-        clientX <= rect.right + 48 &&
-        clientY >= rect.top - 48 &&
-        clientY <= rect.bottom + 48;
-      pointer.current.x = clientX - rect.left;
-      pointer.current.y = clientY - rect.top;
-      pointer.current.active = inside;
-      return { x: pointer.current.x, y: pointer.current.y, inside };
+        clientX >= rect.left - 32 &&
+        clientX <= rect.right + 32 &&
+        clientY >= rect.top - 32 &&
+        clientY <= rect.bottom + 32;
+      const localX = clientX - rect.left;
+      const localY = clientY - rect.top;
+      const p = pointer.current;
+      if (snapCursor || !p.active) {
+        p.prevX = localX;
+        p.prevY = localY;
+        p.vx = 0;
+        p.vy = 0;
+        cursorX = localX;
+        cursorY = localY;
+      } else {
+        p.prevX = p.x;
+        p.prevY = p.y;
+      }
+      p.x = localX;
+      p.y = localY;
+      p.active = inside;
+      return { x: localX, y: localY, inside };
     };
+
     const onWindowPointerMove = (e: PointerEvent) => {
       if (!trackWindowPointer) return;
-      updateFromClient(e.clientX, e.clientY);
+      updatePointerFromClient(e.clientX, e.clientY, false);
     };
     const onWindowPointerDown = (e: PointerEvent) => {
       if (!trackWindowPointer) return;
       if (e.target instanceof Element && e.target.closest('button, a, input, textarea, label, select')) return;
-      const hit = updateFromClient(e.clientX, e.clientY);
-      downX = e.clientX;
-      downY = e.clientY;
+      const isTouch = e.pointerType !== 'mouse';
+      const hit = updatePointerFromClient(e.clientX, e.clientY, isTouch);
+      downClientX = e.clientX;
+      downClientY = e.clientY;
       downInside = hit.inside;
-      if (hit.inside && e.pointerType === 'mouse') {
-        pointer.current.mode = 1;
-        triggerTap(hit.x, hit.y);
+      if (hit.inside) {
+        pointer.current.isDown = true;
+        if (isTouch) {
+          cursorPresence = 1;
+        } else {
+          queueBurst(hit.x, hit.y, 1.0);
+        }
       }
     };
     const onWindowPointerUp = (e: PointerEvent) => {
       if (!trackWindowPointer) return;
-      pointer.current.mode = 0;
+      pointer.current.isDown = false;
       if (downInside && e.pointerType !== 'mouse') {
-        const moved = Math.hypot(e.clientX - downX, e.clientY - downY);
-        if (moved < 14) {
-          const hit = updateFromClient(e.clientX, e.clientY);
-          triggerTap(hit.x, hit.y);
+        const moved = Math.hypot(e.clientX - downClientX, e.clientY - downClientY);
+        if (moved < 16) {
+          const hit = updatePointerFromClient(e.clientX, e.clientY, true);
+          queueBurst(hit.x, hit.y, 0.95);
         }
         pointer.current.active = false;
       }
       downInside = false;
     };
     const onWindowPointerCancel = () => {
-      pointer.current.mode = 0;
+      pointer.current.isDown = false;
       pointer.current.active = false;
       downInside = false;
     };
     const onWindowPointerLeave = () => {
+      pointer.current.isDown = false;
       pointer.current.active = false;
-      pointer.current.mode = 0;
       downInside = false;
     };
+
     if (trackWindowPointer) {
       window.addEventListener('pointermove', onWindowPointerMove, { passive: true });
       window.addEventListener('pointerdown', onWindowPointerDown, { passive: true });
@@ -635,7 +579,7 @@ export default function DustPortrait({
       const rect = element.getBoundingClientRect();
       const nextWidth = Math.max(1, rect.width);
       const nextHeight = Math.max(1, rect.height);
-      if (frameData && Math.abs(nextWidth - cssWidth) < 2 && Math.abs(nextHeight - cssHeight) < 2) {
+      if (system && Math.abs(nextWidth - cssWidth) < 2 && Math.abs(nextHeight - cssHeight) < 2) {
         return;
       }
       cssWidth = nextWidth;
@@ -654,56 +598,20 @@ export default function DustPortrait({
 
       const mobile = cssWidth < 600;
       const aspect = portrait.image.width / portrait.image.height;
-      const maxWidthRatio = compact ? 0.6 : mobile ? 0.6 : 0.52;
-      const maxHeightRatio = compact ? 0.72 : 0.84;
+      const maxWidthRatio = compact ? 0.62 : mobile ? 0.66 : 0.52;
+      const maxHeightRatio = compact ? 0.74 : 0.84;
       const targetH = Math.min(cssHeight * maxHeightRatio, (cssWidth * maxWidthRatio) / aspect);
       const targetW = targetH * aspect;
       const draw = { x: (cssWidth - targetW) / 2, y: (cssHeight - targetH) / 2, width: targetW, height: targetH };
-      const fidelityScale = 1.5;
-      const cellWidth = (mobile ? 2.25 : 1.85) / fidelityScale;
-      frameData = buildCells(portrait.image, portrait.face, draw, cellWidth, mobile);
-      cellCount = frameData.cells.length;
 
-      for (const cell of frameData.cells) {
-        const densityIndex = Math.round(Math.pow(cell.tone, 0.72) * (glyphs.length - 1));
-        const variation = Math.round((hash(cell.seed * 811 + cell.y * 7 + cell.x * 3) - 0.5) * 3);
-        cell.glyph = Math.max(0, Math.min(glyphs.length - 1, densityIndex + variation));
-      }
+      system = buildPixelSystem(portrait.image, portrait.face, draw, mobile);
+      styleArray = new Float32Array(system.count * 4);
 
       if (useWebGL && gl) {
-        const targets = new Float32Array(cellCount * 2);
-        const starts = new Float32Array(cellCount * 2);
-        const metas = new Float32Array(cellCount * 4);
-        const flags = new Float32Array(cellCount * 4);
-        const glyphIdx = new Float32Array(cellCount);
-
-        for (let i = 0; i < cellCount; i++) {
-          const c = frameData.cells[i];
-          targets[i * 2] = c.x;
-          targets[i * 2 + 1] = c.y;
-          starts[i * 2] = c.startX;
-          starts[i * 2 + 1] = c.startY;
-          metas[i * 4] = c.arrival;
-          metas[i * 4 + 1] = c.seed;
-          metas[i * 4 + 2] = c.alpha;
-          metas[i * 4 + 3] = c.tone;
-          flags[i * 4] = c.face;
-          flags[i * 4 + 1] = c.hair;
-          flags[i * 4 + 2] = c.body;
-          flags[i * 4 + 3] = c.iris;
-          glyphIdx[i] = c.glyph;
-        }
-
-        gl.bindBuffer(gl.ARRAY_BUFFER, targetBuf);
-        gl.bufferData(gl.ARRAY_BUFFER, targets, gl.STATIC_DRAW);
-        gl.bindBuffer(gl.ARRAY_BUFFER, startBuf);
-        gl.bufferData(gl.ARRAY_BUFFER, starts, gl.STATIC_DRAW);
-        gl.bindBuffer(gl.ARRAY_BUFFER, metaBuf);
-        gl.bufferData(gl.ARRAY_BUFFER, metas, gl.STATIC_DRAW);
-        gl.bindBuffer(gl.ARRAY_BUFFER, flagsBuf);
-        gl.bufferData(gl.ARRAY_BUFFER, flags, gl.STATIC_DRAW);
-        gl.bindBuffer(gl.ARRAY_BUFFER, glyphBuf);
-        gl.bufferData(gl.ARRAY_BUFFER, glyphIdx, gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, system.livePos, gl.DYNAMIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, styleBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, styleArray, gl.DYNAMIC_DRAW);
       }
 
       staticRendered = false;
@@ -717,84 +625,208 @@ export default function DustPortrait({
     observer.observe(element);
     refresh();
 
-    const stepPhysics = (dt: number, motionOff: boolean) => {
+    const stepSimulation = (elapsed: number, dt: number, motionOff: boolean) => {
+      if (!system) return;
+      const stepDt = Math.min(dt, 0.033);
+      const {
+        count,
+        tx,
+        ty,
+        startX,
+        startY,
+        tone,
+        alpha,
+        arrival,
+        seed,
+        face,
+        hair,
+        body,
+        iris,
+        px,
+        py,
+        vx,
+        vy,
+        excite,
+        livePos,
+      } = system;
+
       const targetScroll = motionOff ? 0 : clamp(scrollRef?.current ?? 0, 0, 1);
-      const scrollLerp = 1 - Math.exp(-dt * 8.5);
-      smoothScroll += (targetScroll - smoothScroll) * scrollLerp;
+      smoothScroll += (targetScroll - smoothScroll) * (1 - Math.exp(-stepDt * 9));
 
       const p = pointer.current;
       const targetPresence = !motionOff && p.active ? 1 : 0;
-      const presenceRate = p.active ? 10.5 : 2.8; // Quick subtle entrance, gradual natural fade-out
-      cursorPresence += (targetPresence - cursorPresence) * (1 - Math.exp(-dt * presenceRate));
+      cursorPresence += (targetPresence - cursorPresence) * (1 - Math.exp(-stepDt * (p.active ? 18 : 4)));
 
       if (!motionOff && p.active) {
-        // Critically damped spring tracking cursor position
-        const stiffness = 155;
-        const damping = 23;
-        const ax = (p.x - cursorX) * stiffness - cursorVx * damping;
-        const ay = (p.y - cursorY) * stiffness - cursorVy * damping;
-        cursorVx += ax * dt;
-        cursorVy += ay * dt;
-        cursorX += cursorVx * dt;
-        cursorY += cursorVy * dt;
-
-        wakeTimer += dt;
-        const moved = Math.hypot(cursorX - lastWakeX, cursorY - lastWakeY);
-        if (moved > 8 || wakeTimer > 0.036) {
-          const w = wakeNodes[wakeCursor];
-          w.x = cursorX;
-          w.y = cursorY;
-          w.vx = clamp(cursorVx, -900, 900);
-          w.vy = clamp(cursorVy, -900, 900);
-          w.strength = clamp(0.38 + Math.hypot(cursorVx, cursorVy) / 1400, 0.35, 1);
-          wakeCursor = (wakeCursor + 1) % WAKE_COUNT;
-          lastWakeX = cursorX;
-          lastWakeY = cursorY;
-          wakeTimer = 0;
-        }
+        const instantVx = clamp((p.x - cursorX) / Math.max(0.008, stepDt), -1800, 1800);
+        const instantVy = clamp((p.y - cursorY) / Math.max(0.008, stepDt), -1800, 1800);
+        p.vx += (instantVx - p.vx) * (1 - Math.exp(-stepDt * 18));
+        p.vy += (instantVy - p.vy) * (1 - Math.exp(-stepDt * 18));
+        const trackRate = 1 - Math.exp(-stepDt * 28);
+        cursorX += (p.x - cursorX) * trackRate;
+        cursorY += (p.y - cursorY) * trackRate;
       } else {
-        cursorVx *= Math.exp(-dt * 8);
-        cursorVy *= Math.exp(-dt * 8);
+        p.vx *= Math.exp(-stepDt * 10);
+        p.vy *= Math.exp(-stepDt * 10);
       }
 
-      for (let i = 0; i < WAKE_COUNT; i++) {
-        const w = wakeNodes[i];
-        w.strength *= Math.exp(-dt * 2.5);
-        w.x += w.vx * dt * 0.06;
-        w.y += w.vy * dt * 0.06;
-        w.vx *= Math.exp(-dt * 4);
-        w.vy *= Math.exp(-dt * 4);
-        wakeUniform[i * 4] = w.x;
-        wakeUniform[i * 4 + 1] = w.y;
-        wakeUniform[i * 4 + 2] = w.vx;
-        wakeUniform[i * 4 + 3] = w.strength;
-      }
-
-      const targetGazeX = !motionOff && p.active ? clamp((cursorX - cssWidth * 0.5) / (cssWidth * 0.5), -1, 1) : 0;
-      const targetGazeY = !motionOff && p.active ? clamp((cursorY - cssHeight * 0.5) / (cssHeight * 0.5), -1, 1) : 0;
-      const gazeLerp = 1 - Math.exp(-dt * 7.5);
+      const targetGazeX = !motionOff && p.active ? clamp((cursorX - centerX) / Math.max(1, cssWidth * 0.5), -1, 1) : 0;
+      const targetGazeY = !motionOff && p.active ? clamp((cursorY - centerY) / Math.max(1, cssHeight * 0.5), -1, 1) : 0;
+      const gazeLerp = 1 - Math.exp(-stepDt * 7.5);
       gazeX += (targetGazeX - gazeX) * gazeLerp;
       gazeY += (targetGazeY - gazeY) * gazeLerp;
 
-      // Smooth unified silhouette lean spring (connects face, head, neck, and shoulders)
-      const targetLeanX = !motionOff ? targetGazeX * 3.2 * cursorPresence : 0;
-      const targetLeanY = !motionOff ? targetGazeY * 1.8 * cursorPresence : 0;
-      const leanStiff = 68;
-      const leanDamp = 14;
-      leanVx += ((targetLeanX - leanX) * leanStiff - leanVx * leanDamp) * dt;
-      leanVy += ((targetLeanY - leanY) * leanStiff - leanVy * leanDamp) * dt;
-      leanX += leanVx * dt;
-      leanY += leanVy * dt;
+      const activeBursts = !motionOff ? bursts.splice(0, bursts.length) : [];
 
-      if (tapStrength > 0.001) {
-        tapRadius += dt * 210;
-        tapStrength *= Math.exp(-dt * 2.5);
-        if (tapStrength < 0.002) tapStrength = 0;
+      const mobile = cssWidth < 600;
+      const cursorRadius = Math.max(72, Math.min(130, Math.min(cssWidth, cssHeight) * (mobile ? 0.22 : 0.19)));
+      const cursorRadiusSq = cursorRadius * cursorRadius;
+      const maxOffset = mobile ? 92 : 128;
+      const settled = elapsed >= ASSEMBLY_TOTAL_SECONDS;
+
+      // Single pass updating per-pixel position, velocity, target reconstruction, cursor scatter, and click bursts
+      for (let i = 0; i < count; i++) {
+        const tX = tx[i];
+        const tY = ty[i];
+        const f = face[i];
+        const h = hair[i];
+        const b = body[i];
+        const ir = iris[i];
+        const s = seed[i];
+
+        // Target rest coordinates (subtle organic life + scroll depth)
+        let restX = tX;
+        let restY = tY;
+        if (!motionOff) {
+          const breathe = b * Math.sin(elapsed * 0.9) * 0.55;
+          const hairWave =
+            h * (Math.sin(elapsed * 0.8 + tY * 0.025 + tX * 0.012) * 1.1 + Math.sin(elapsed * 0.36 + tX * 0.015) * 0.45);
+          restX += breathe + hairWave + gazeX * 1.5 * ir;
+          restY += b * Math.cos(elapsed * 0.68) * 0.28 + gazeY * 0.9 * ir;
+
+          if (smoothScroll > 0.0005) {
+            const dxC = tX - centerX;
+            const dyC = tY - centerY;
+            const depth = (1.2 - f * 0.86) * (0.9 + b * 0.32);
+            const driftA = s * 6.28318 + smoothScroll * 2.4;
+            const shield = 1 - f * 0.84;
+            restX += dxC * smoothScroll * 0.22 * depth + Math.cos(driftA) * shield * smoothScroll * 5.0;
+            restY += dyC * smoothScroll * 0.16 * depth - smoothScroll * 12 * (depth - 0.5) + Math.sin(driftA * 1.15) * shield * smoothScroll * 4.0;
+          }
+        }
+
+        const revealAt = arrival[i] * FLIGHT_SECONDS;
+        const travel = motionOff ? 1 : clamp((elapsed - revealAt) / SETTLE_SPAN);
+        const reveal = settled || motionOff ? 1 : smooth(0, 1, travel);
+
+        if (motionOff) {
+          px[i] = restX;
+          py[i] = restY;
+          vx[i] = 0;
+          vy[i] = 0;
+          excite[i] = 0;
+        } else if (travel <= 0) {
+          px[i] = startX[i];
+          py[i] = startY[i];
+          vx[i] = 0;
+          vy[i] = 0;
+          excite[i] = 0;
+        } else if (!settled && travel < 0.92) {
+          const flight = 1 - reveal;
+          const arcX = 0.75 + 0.18 * Math.sin(elapsed * 1.8 + s * 9);
+          px[i] = restX + (startX[i] - tX) * flight * arcX;
+          py[i] = restY + (startY[i] - tY) * flight + Math.sin(elapsed * 2.2 + s * 15) * flight * 2.5;
+          vx[i] = 0;
+          vy[i] = 0;
+          excite[i] = flight * 0.55;
+        } else {
+          let x = px[i];
+          let y = py[i];
+          let curVx = vx[i];
+          let curVy = vy[i];
+
+          // 1. Damped spring pulling this pixel smoothly back to reconstruct the portrait
+          const stiffness = 20 + f * 12;
+          const damping = 5.4 + f * 1.4;
+          let ax = (restX - x) * stiffness - curVx * damping;
+          let ay = (restY - y) * stiffness - curVy * damping;
+
+          // 2. Continuous cursor / finger physical repulsion + cursor wake momentum
+          if (cursorPresence > 0.01) {
+            const dx = x - cursorX;
+            const dy = y - cursorY;
+            const distSq = dx * dx + dy * dy;
+            if (distSq < cursorRadiusSq) {
+              const dist = Math.sqrt(distSq);
+              const prox = 1 - dist / cursorRadius;
+              const falloff = prox * prox * cursorPresence;
+              const dirAngle = (dist > 0.5 ? Math.atan2(dy, dx) : s * Math.PI * 2) + (s - 0.5) * 0.55;
+              const scatterSpeed = (0.72 + s * 0.58) * (f > 0.4 ? 1 - f * 0.28 : 1.0);
+              const pressBoost = p.isDown ? 1.45 : 1.0;
+              const pushForce = 1850 * falloff * scatterSpeed * pressBoost;
+              ax += Math.cos(dirAngle) * pushForce + p.vx * falloff * 1.35 * scatterSpeed;
+              ay += Math.sin(dirAngle) * pushForce + p.vy * falloff * 1.35 * scatterSpeed;
+            }
+          }
+
+          // 3. Click / tap explosion impulse
+          for (let bi = 0; bi < activeBursts.length; bi++) {
+            const burst = activeBursts[bi];
+            const dx = x - burst.x;
+            const dy = y - burst.y;
+            const distSq = dx * dx + dy * dy;
+            if (distSq < burst.radius * burst.radius) {
+              const dist = Math.sqrt(distSq);
+              const prox = 1 - dist / burst.radius;
+              const wave = (0.4 + 0.6 * prox * prox) * burst.strength;
+              const scatterAngle = (dist > 0.5 ? Math.atan2(dy, dx) : s * Math.PI * 2) + (s - 0.5) * 0.72;
+              const impulse = (340 + s * 280) * wave * (f > 0.45 ? 0.78 : 1.08);
+              curVx += Math.cos(scatterAngle) * impulse;
+              curVy += Math.sin(scatterAngle) * impulse;
+            }
+          }
+
+          curVx += ax * stepDt;
+          curVy += ay * stepDt;
+          x += curVx * stepDt;
+          y += curVy * stepDt;
+
+          // Soft outer leash keeps displaced pixels clearly visible around the silhouette without losing form
+          const offX = x - restX;
+          const offY = y - restY;
+          const offDist = Math.hypot(offX, offY);
+          const localCap = maxOffset * (1 - f * 0.36);
+          if (offDist > localCap) {
+            const scale = localCap / offDist;
+            x = restX + offX * scale;
+            y = restY + offY * scale;
+            curVx *= 0.65;
+            curVy *= 0.65;
+          }
+
+          px[i] = x;
+          py[i] = y;
+          vx[i] = curVx;
+          vy[i] = curVy;
+          const speed = Math.hypot(curVx, curVy);
+          excite[i] = clamp(offDist / 36 + speed / 260);
+        }
+
+        livePos[i * 2] = px[i];
+        livePos[i * 2 + 1] = py[i];
+
+        const shimmer = motionOff ? 1 : 0.94 + 0.06 * Math.sin(elapsed * 1.6 + s * 26);
+        const scrollFade = 1 - smoothScroll * 0.06 * b;
+        const idx4 = i * 4;
+        styleArray[idx4] = tone[i];
+        styleArray[idx4 + 1] = travel <= 0 ? 0 : clamp(alpha[i] * reveal * shimmer * scrollFade);
+        styleArray[idx4 + 2] = f;
+        styleArray[idx4 + 3] = excite[i];
       }
     };
 
     const renderWebGL = (elapsed: number, motionOff: boolean) => {
-      if (!gl || !bgProg || !pProg || !frameData) return;
+      if (!gl || !bgProg || !pProg || !system) return;
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.clearColor(0, 0, 0, 1);
       gl.clear(gl.COLOR_BUFFER_BIT);
@@ -802,7 +834,6 @@ export default function DustPortrait({
       const progress = clamp(elapsed / ASSEMBLY_TOTAL_SECONDS);
       const openingGlow = motionOff ? 0.025 : (1 - smooth(0.45, 0.95, progress)) * 0.13 + 0.03;
 
-      // Pass 1: Background ambient golden core + soft cursor light field
       gl.disable(gl.BLEND);
       gl.useProgram(bgProg);
       gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
@@ -817,57 +848,37 @@ export default function DustPortrait({
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       gl.disableVertexAttribArray(aQuad);
 
-      // Pass 2: Precomputed ASCII glyph particles on GPU
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.useProgram(pProg);
 
-      const bindAttr = (buf: WebGLBuffer | null, name: string, size: number) => {
-        const loc = gl.getAttribLocation(pProg!, name);
-        if (loc < 0 || !buf) return -1;
-        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-        gl.enableVertexAttribArray(loc);
-        gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
-        return loc;
-      };
+      const locPos = gl.getAttribLocation(pProg, 'a_pos');
+      if (locPos >= 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, system.livePos);
+        gl.enableVertexAttribArray(locPos);
+        gl.vertexAttribPointer(locPos, 2, gl.FLOAT, false, 0, 0);
+      }
 
-      const locTarget = bindAttr(targetBuf, 'a_target', 2);
-      const locStart = bindAttr(startBuf, 'a_start', 2);
-      const locMeta = bindAttr(metaBuf, 'a_meta', 4);
-      const locFlags = bindAttr(flagsBuf, 'a_flags', 4);
-      const locGlyph = bindAttr(glyphBuf, 'a_glyph', 1);
+      const locStyle = gl.getAttribLocation(pProg, 'a_style');
+      if (locStyle >= 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, styleBuf);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, styleArray);
+        gl.enableVertexAttribArray(locStyle);
+        gl.vertexAttribPointer(locStyle, 4, gl.FLOAT, false, 0, 0);
+      }
 
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, atlasTex);
-      gl.uniform1i(gl.getUniformLocation(pProg, 'u_atlas'), 0);
-      gl.uniform2f(gl.getUniformLocation(pProg, 'u_atlasGrid'), atlas.cols, atlas.rows);
       gl.uniform2f(gl.getUniformLocation(pProg, 'u_resolution'), cssWidth, cssHeight);
-      gl.uniform2f(gl.getUniformLocation(pProg, 'u_center'), centerX, centerY);
-      gl.uniform1f(gl.getUniformLocation(pProg, 'u_time'), elapsed);
-      gl.uniform1f(gl.getUniformLocation(pProg, 'u_flightSeconds'), FLIGHT_SECONDS);
-      gl.uniform1f(gl.getUniformLocation(pProg, 'u_totalSeconds'), ASSEMBLY_TOTAL_SECONDS);
-      gl.uniform1f(gl.getUniformLocation(pProg, 'u_pointSize'), Math.max(3, frameData.rowHeight * 1.42 * dpr));
-      gl.uniform1f(gl.getUniformLocation(pProg, 'u_motionOff'), motionOff ? 1 : 0);
-      gl.uniform1f(gl.getUniformLocation(pProg, 'u_scroll'), smoothScroll);
-      gl.uniform2f(gl.getUniformLocation(pProg, 'u_gaze'), gazeX, gazeY);
-      gl.uniform2f(gl.getUniformLocation(pProg, 'u_cursor'), cursorX, cursorY);
-      gl.uniform1f(gl.getUniformLocation(pProg, 'u_presence'), cursorPresence);
-      gl.uniform1f(gl.getUniformLocation(pProg, 'u_pressMode'), pointer.current.mode === 1 ? 1 : 0);
-      gl.uniform2f(gl.getUniformLocation(pProg, 'u_lean'), leanX, leanY);
-      gl.uniform4f(gl.getUniformLocation(pProg, 'u_tap'), tapX, tapY, tapRadius, tapStrength);
-      gl.uniform4fv(gl.getUniformLocation(pProg, 'u_wake[0]'), wakeUniform);
+      gl.uniform1f(gl.getUniformLocation(pProg, 'u_pointSize'), Math.max(2, system.pixelSize * dpr));
 
-      gl.drawArrays(gl.POINTS, 0, cellCount);
+      gl.drawArrays(gl.POINTS, 0, system.count);
 
-      if (locTarget >= 0) gl.disableVertexAttribArray(locTarget);
-      if (locStart >= 0) gl.disableVertexAttribArray(locStart);
-      if (locMeta >= 0) gl.disableVertexAttribArray(locMeta);
-      if (locFlags >= 0) gl.disableVertexAttribArray(locFlags);
-      if (locGlyph >= 0) gl.disableVertexAttribArray(locGlyph);
+      if (locPos >= 0) gl.disableVertexAttribArray(locPos);
+      if (locStyle >= 0) gl.disableVertexAttribArray(locStyle);
     };
 
     const renderFallback2D = (elapsed: number, motionOff: boolean) => {
-      if (!ctx2d || !frameData) return;
+      if (!ctx2d || !system) return;
       ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx2d.fillStyle = '#000';
       ctx2d.fillRect(0, 0, cssWidth, cssHeight);
@@ -882,120 +893,41 @@ export default function DustPortrait({
       ctx2d.fillRect(0, 0, cssWidth, cssHeight);
 
       if (!motionOff && cursorPresence > 0.01) {
-        const cursorGrad = ctx2d.createRadialGradient(cursorX, cursorY, 2, cursorX, cursorY, 140);
-        cursorGrad.addColorStop(0, `rgba(246, 196, 83, ${0.15 * cursorPresence})`);
+        const cursorGrad = ctx2d.createRadialGradient(cursorX, cursorY, 2, cursorX, cursorY, 145);
+        cursorGrad.addColorStop(0, `rgba(246, 196, 83, ${0.14 * cursorPresence})`);
         cursorGrad.addColorStop(1, 'rgba(246, 196, 83, 0)');
         ctx2d.fillStyle = cursorGrad;
         ctx2d.fillRect(0, 0, cssWidth, cssHeight);
       }
 
-      const { cells, rowHeight: cellH } = frameData;
-      const settled = elapsed >= ASSEMBLY_TOTAL_SECONDS;
-      const liveFactor = motionOff ? 0 : Math.max(settled ? 1 : 0, smooth(0.72, 0.92, progress));
-      const spriteSize = Math.max(3, cellH * 1.42 * (1 + smoothScroll * 0.09));
-      const half = spriteSize * 0.5;
-      const outerFloat = !motionOff && smoothScroll > 0.02 ? smooth(0.02, 1, smoothScroll) : 0;
-
-      for (const cell of cells) {
-        let reveal = 1;
-        let x = cell.x;
-        let y = cell.y;
-        if (!settled && !motionOff) {
-          const travel = clamp((elapsed - cell.arrival * FLIGHT_SECONDS) / 0.78);
-          if (travel <= 0) continue;
-          const settle = smooth(0, 1, travel);
-          const flight = 1 - settle;
-          x += (cell.startX - cell.x) * flight * (0.72 + 0.18 * Math.sin(elapsed * 1.8 + cell.seed * 9));
-          y += (cell.startY - cell.y) * flight;
-          reveal = settle;
-        }
-
-        if (liveFactor > 0.001) {
-          const breathing = cell.body * Math.sin(elapsed * 0.85) * 0.52;
-          const hairWave =
-            cell.hair *
-            (Math.sin(elapsed * 0.78 + cell.y * 0.024 + cell.x * 0.012) * 0.95 +
-              Math.sin(elapsed * 0.34 + cell.x * 0.016) * 0.4);
-          const heightFactor = clamp(1.15 - (cell.y / Math.max(1, cssHeight)) * 0.7, 0.35, 1.15);
-          x += (breathing + hairWave + gazeX * 1.45 * cell.iris + leanX * heightFactor) * liveFactor;
-          y += (cell.body * Math.cos(elapsed * 0.65) * 0.24 + gazeY * 0.85 * cell.iris + leanY * heightFactor) * liveFactor;
-
-          if (smoothScroll > 0.0005) {
-            const dxC = cell.x - centerX;
-            const dyC = cell.y - centerY;
-            const layerDepth = (1.18 + (0.34 - 1.18) * cell.face) * (0.88 + (1.24 - 0.88) * cell.body);
-            const driftAngle = cell.seed * 6.28318 + smoothScroll * 2.4;
-            const faceShield = 1 - cell.face * 0.85;
-            x += dxC * smoothScroll * 0.22 * layerDepth + Math.cos(driftAngle) * outerFloat * faceShield * 5.2;
-            y += dyC * smoothScroll * 0.16 * layerDepth - smoothScroll * 14 * (layerDepth - 0.52) + Math.sin(driftAngle * 1.15) * outerFloat * faceShield * 4.2;
-          }
-
-          let dispX = 0;
-          let dispY = 0;
-          if (cursorPresence > 0.001) {
-            const dx = x - cursorX;
-            const dy = y - cursorY;
-            const dist2 = dx * dx + dy * dy;
-            const sigma = 88;
-            if (dist2 < sigma * sigma * 6) {
-              const g = Math.exp(-dist2 / (2 * sigma * sigma)) * cursorPresence;
-              const signDir = pointer.current.mode === 1 ? -1 : 1;
-              dispX += (dx / sigma) * g * 8.6 * signDir + (-dy / sigma) * g * 2.4;
-              dispY += (dy / sigma) * g * 8.6 * signDir + (dx / sigma) * g * 2.4;
-            }
-          }
-          if (tapStrength > 0.002) {
-            const tx = x - tapX;
-            const ty = y - tapY;
-            const td = Math.hypot(tx, ty) + 0.001;
-            const ringDelta = td - tapRadius;
-            if (Math.abs(ringDelta) < 120) {
-              const ringEnv = Math.exp(-(ringDelta * ringDelta) / (2 * 46 * 46)) * tapStrength;
-              dispX += (tx / td) * 7.5 * ringEnv;
-              dispY += (ty / td) * 7.5 * ringEnv;
-            }
-          }
-          const regionDamp = 1 - cell.face * 0.52;
-          const maxDisp = 11 - cell.face * 5.6;
-          dispX *= regionDamp;
-          dispY *= regionDamp;
-          const dLen = Math.hypot(dispX, dispY);
-          if (dLen > maxDisp) {
-            dispX *= maxDisp / dLen;
-            dispY *= maxDisp / dLen;
-          }
-          x += dispX * liveFactor;
-          y += dispY * liveFactor;
-        }
-
-        const shimmer = motionOff ? 1 : 0.94 + 0.06 * Math.sin(elapsed * 1.65 + cell.seed * 28);
-        const scrollFade = (1 - smoothScroll * 0.08 * cell.body) * (1 + smoothScroll * 0.06 * cell.face);
-        const faceAlphaLift = cell.face * 0.09 + cell.iris * 0.08;
-        const col = cell.glyph % atlas.cols;
-        const row = Math.floor(cell.glyph / atlas.cols);
-        ctx2d.globalAlpha = clamp((cell.alpha + faceAlphaLift) * shimmer * reveal * scrollFade * (0.5 + 0.5 * Math.pow(cell.tone, 0.68)));
-        ctx2d.drawImage(
-          atlas.canvas,
-          col * atlas.cellSize,
-          row * atlas.cellSize,
-          atlas.cellSize,
-          atlas.cellSize,
-          x - half,
-          y - half,
-          spriteSize,
-          spriteSize,
-        );
+      const { count, px, py, pixelSize } = system;
+      for (let i = 0; i < count; i++) {
+        const idx4 = i * 4;
+        const a = styleArray[idx4 + 1];
+        if (a <= 0.01) continue;
+        const t = styleArray[idx4];
+        const f = styleArray[idx4 + 2];
+        const ex = styleArray[idx4 + 3];
+        const luma = clamp(0.48 + 0.52 * Math.pow(t, 0.68) + f * 0.07 + ex * 0.14);
+        const r = Math.round((255 * (1 - ex * 0.035) + 246 * ex * 0.035) * luma);
+        const g = Math.round((247 * (1 - ex * 0.3) + 196 * ex * 0.3) * luma);
+        const b = Math.round((232 * (1 - ex * 0.65) + 83 * ex * 0.65) * luma);
+        const sz = pixelSize * (1 + ex * 0.16);
+        const half = sz * 0.5;
+        ctx2d.globalAlpha = a;
+        ctx2d.fillStyle = `rgb(${r},${g},${b})`;
+        ctx2d.fillRect(px[i] - half, py[i] - half, sz, sz);
       }
       ctx2d.globalAlpha = 1;
     };
 
     const unsubscribe = subscribeFrame((now, dt) => {
-      if (!frameData) return;
+      if (!system) return;
       const motionOff = reduced || reducedMotion();
       if (motionOff && staticRendered) return;
 
       const elapsed = motionOff ? ASSEMBLY_TOTAL_SECONDS : (now - start) / 1000;
-      stepPhysics(dt, motionOff);
+      stepSimulation(elapsed, dt, motionOff);
 
       if (useWebGL) {
         renderWebGL(elapsed, motionOff);
@@ -1024,12 +956,8 @@ export default function DustPortrait({
         if (bgProg) gl.deleteProgram(bgProg);
         if (pProg) gl.deleteProgram(pProg);
         if (quadBuf) gl.deleteBuffer(quadBuf);
-        if (targetBuf) gl.deleteBuffer(targetBuf);
-        if (startBuf) gl.deleteBuffer(startBuf);
-        if (metaBuf) gl.deleteBuffer(metaBuf);
-        if (flagsBuf) gl.deleteBuffer(flagsBuf);
-        if (glyphBuf) gl.deleteBuffer(glyphBuf);
-        if (atlasTex) gl.deleteTexture(atlasTex);
+        if (posBuf) gl.deleteBuffer(posBuf);
+        if (styleBuf) gl.deleteBuffer(styleBuf);
       }
     };
   }, [portrait, compact, interactive, replayKey, reduced, scrollRef]);
@@ -1043,20 +971,18 @@ export default function DustPortrait({
   const press = useCallback(
     (event: React.PointerEvent<HTMLCanvasElement>) => {
       updatePointer(event);
-      if (event.pointerType === 'mouse') {
-        pointer.current.mode = 1;
-      }
+      pointer.current.isDown = true;
     },
     [updatePointer],
   );
   const release = useCallback((event: React.PointerEvent<HTMLCanvasElement>) => {
-    pointer.current.mode = 0;
+    pointer.current.isDown = false;
     if (event.pointerType !== 'mouse') pointer.current.active = false;
   }, []);
   const leave = useCallback(() => {
     if (interactive ?? (!compact && !reduced)) return;
     pointer.current.active = false;
-    pointer.current.mode = 0;
+    pointer.current.isDown = false;
   }, [interactive, compact, reduced]);
 
   return (
