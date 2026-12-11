@@ -101,3 +101,24 @@ test('edge functions avoid cross-boundary imports, exclude obsolete ad functions
   assert.match(getGiftSrc, /corsPreflightResponse\(req,\s*ALLOWED_METHODS\)/);
   assert.match(getGiftSrc, /jsonResponse\(req,\s*status,\s*body,\s*ALLOWED_METHODS\)/);
 });
+
+test('workflow triggers recognize modern service_role session settings and publish-gift separates DB errors from idempotent conflicts', () => {
+  for (const rel of [
+    'supabase/schema.sql',
+    'supabase/migrations/20261211193021_fix_service_role_trigger_detection.sql',
+  ]) {
+    const sql = readRel(rel);
+    assert.match(sql, /coalesce\(current_setting\('role',\s*true\),\s*''\)\s*=\s*'service_role'/i, `Missing role GUC check in ${rel}`);
+    assert.match(sql, /current_setting\('request\.jwt\.claims',\s*true\)/i, `Missing jwt.claims check in ${rel}`);
+    assert.match(sql, /if\s+is_service\s+then/i, `Missing is_service guard in ${rel}`);
+    assert.match(sql, /Immutable gift identifiers cannot be modified/i, `Missing immutability guard in ${rel}`);
+    assert.match(sql, /Gifts must be published through the publish service/i, `Missing publish guard in ${rel}`);
+  }
+
+  const publishSrc = readRel('supabase/functions/publish-gift/index.ts');
+  assert.match(publishSrc, /if\s*\(pubErr\)\s*\{\s*return\s+respond\(req,\s*500,/s);
+  assert.match(publishSrc, /if\s*\(!published\)\s*\{/s);
+  assert.match(publishSrc, /latest\.status\s*===\s*'published'/);
+  assert.match(publishSrc, /idempotent:\s*true/);
+  assert.match(publishSrc, /latest\.status\s*===\s*'revoked'/);
+});

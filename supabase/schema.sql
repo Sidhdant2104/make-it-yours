@@ -51,9 +51,17 @@ security definer
 set search_path = ''
 as $$
 declare
-  jwt_role text := coalesce(current_setting('request.jwt.claim.role', true), '');
+  jwt_role text := coalesce(
+    nullif(current_setting('request.jwt.claim.role', true), ''),
+    nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role',
+    ''
+  );
+  is_service boolean := (
+    coalesce(current_setting('role', true), '') = 'service_role'
+    or jwt_role = 'service_role'
+  );
 begin
-  if jwt_role = 'service_role' then
+  if is_service then
     NEW.updated_at := now();
     return NEW;
   end if;
@@ -114,13 +122,21 @@ security definer
 set search_path = ''
 as $$
 declare
-  jwt_role text := coalesce(current_setting('request.jwt.claim.role', true), '');
+  jwt_role text := coalesce(
+    nullif(current_setting('request.jwt.claim.role', true), ''),
+    nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role',
+    ''
+  );
+  is_service boolean := (
+    coalesce(current_setting('role', true), '') = 'service_role'
+    or jwt_role = 'service_role'
+  );
   is_anon boolean := coalesce((auth.jwt() ->> 'is_anonymous')::boolean, false);
   hourly_count integer;
   draft_count integer;
   total_active integer;
 begin
-  if jwt_role = 'service_role' then
+  if is_service then
     return NEW;
   end if;
 

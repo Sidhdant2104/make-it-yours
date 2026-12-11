@@ -82,7 +82,26 @@ Deno.serve(async req => {
       .select('slug')
       .maybeSingle();
 
-    if (pubErr || !published) {
+    if (pubErr) {
+      return respond(req, 500, { error: 'Could not publish gift. Please try again.' });
+    }
+
+    if (!published) {
+      const { data: latest, error: latestErr } = await admin
+        .from('experiences')
+        .select('id, slug, creator_id, status')
+        .eq('id', experienceId)
+        .maybeSingle();
+
+      if (latestErr) {
+        return respond(req, 500, { error: 'Could not publish gift. Please try again.' });
+      }
+      if (latest && latest.creator_id === user.id && latest.status === 'published') {
+        return respond(req, 200, { slug: latest.slug, idempotent: true });
+      }
+      if (latest && latest.status === 'revoked') {
+        return respond(req, 409, { error: 'Revoked gifts cannot be republished.' });
+      }
       return respond(req, 409, { error: 'Could not publish this gift.' });
     }
 
