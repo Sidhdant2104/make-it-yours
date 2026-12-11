@@ -1,6 +1,6 @@
 # Solenne
 
-An immersive gifting experience built with React, Vite, TypeScript, Three.js, React Three Fiber, Framer Motion, and Supabase.
+An immersive digital gifting experience built with React, Vite, TypeScript, Framer Motion, MediaPipe Vision, and Supabase.
 
 ## Run locally
 

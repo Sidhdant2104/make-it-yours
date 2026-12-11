@@ -154,8 +154,25 @@ export async function createForegroundPng(source: HTMLCanvasElement): Promise<Bl
     }
     outputContext.putImageData(subject, 0, 0);
 
-    const png = await new Promise<Blob>((resolve, reject) => output.toBlob(blob => blob ? resolve(blob) : reject(new Error('Could not encode the transparent portrait PNG.')), 'image/png'));
-    return png;
+    const encodeCanvas = (target: HTMLCanvasElement, type: string, quality?: number) =>
+      new Promise<Blob>((resolve, reject) =>
+        target.toBlob(blob => (blob ? resolve(blob) : reject(new Error('Could not encode the transparent portrait.'))), type, quality),
+      );
+
+    // Prefer compact transparent WebP so uploads stay well below the 5 MB storage limit.
+    let cutout = await encodeCanvas(output, 'image/webp', 0.92).catch(() => encodeCanvas(output, 'image/png'));
+    if (cutout.size > 4_500_000) {
+      const scaled = document.createElement('canvas');
+      const factor = Math.sqrt(4_000_000 / cutout.size);
+      scaled.width = Math.max(256, Math.round(output.width * factor));
+      scaled.height = Math.max(256, Math.round(output.height * factor));
+      const scaledCtx = scaled.getContext('2d');
+      if (scaledCtx) {
+        scaledCtx.drawImage(output, 0, 0, scaled.width, scaled.height);
+        cutout = await encodeCanvas(scaled, 'image/webp', 0.88).catch(() => encodeCanvas(scaled, 'image/png'));
+      }
+    }
+    return cutout;
   } finally {
     result.close();
   }

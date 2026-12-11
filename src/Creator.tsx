@@ -1,69 +1,688 @@
-import { useMemo, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { ArrowLeft, ArrowRight, Check, ImagePlus, RotateCcw, Sparkles, X } from 'lucide-react';
-import { createGift, slugify, type Gift, type MotionSettings, type PortraitStyle, type PortraitFidelity, type TypographyMode, defaultMotion, defaultPortraitStyle, defaultPortraitFidelity } from './data';
+import { useCallback, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  Copy,
+  ExternalLink,
+  ImagePlus,
+  Monitor,
+  RotateCcw,
+  Share2,
+  Smartphone,
+  Sparkles,
+} from 'lucide-react';
+import { copyToClipboard, createGift, slugify, type Gift } from './data';
 import DustPortrait from './DustPortrait';
+import BloomingFlowers from './BloomingFlowers';
+import PhotoCropper, { defaultCrop, exportCroppedCanvas, type CropState } from './PhotoCropper';
 
-const themes=[{name:'Golden hour',value:'#f6c453'},{name:'Terracotta',value:'#e99a68'},{name:'Soft cream',value:'#d8d1ad'},{name:'Warm rose',value:'#e7989c'}];
-const controls:[keyof MotionSettings,string,string,number,number,number][]=[
- ['intensity','Dust intensity','Particle count',.65,1.5,.05],['size','Particle size','Fine ↔ Bold',.7,1.4,.05],['speed','Assembly speed','Slow ↔ Lively',.55,1.5,.05],['brightness','Glow','Soft ↔ Radiant',.75,1.3,.05],['sensitivity','Touch response','Gentle ↔ Expressive',.5,1.5,.05]
-];
-const portraitStyles:{id:PortraitStyle;name:string;description:string;preview:string}[]=[
- {id:'dust',name:'Dust',description:'Luminous points drift into a fine portrait.',preview:'DUST'},
- {id:'pixel',name:'Micro Pixel',description:'A close, precise digital portrait.',preview:'PIXEL'},
- {id:'typography',name:'Words',description:'Letters from your note become the image.',preview:'WORDS'},
- {id:'hologram',name:'Hologram',description:'A luminous scan with a soft shimmer.',preview:'HOLO'}
-];
-const fidelityOptions:{id:PortraitFidelity;name:string;description:string}[]=[
- {id:'artistic',name:'Artistic',description:'Stronger stylization'},
- {id:'balanced',name:'Balanced',description:'Photo and effect in balance'},
- {id:'ultra',name:'Ultra Detail',description:'Keep the source image clearest'}
+const STEP_NAMES = ['Photograph', 'Personalize', 'Preview', 'Share'];
+
+const CURATED_MESSAGES = [
+  "Somehow, we became each other's sunlight.",
+  "You'll always be the one that feels like home.",
+  'If the world gets heavy, I hope you remember how loved you are.',
+  "In every version of my life, I'm grateful our paths crossed.",
+  'You make ordinary moments feel like something worth remembering.',
+  "Some people feel like a little piece of peace. You're that person to me.",
+  'No matter how far life takes us, a part of my heart will always be with you.',
+  'I hope life gives you the same warmth you bring into mine.',
+  'You are one of my favorite reasons to believe in beautiful things.',
+  'Even on the quiet days, you mean more than words can say.',
 ];
 
-export default function Creator(){
- const navigate=useNavigate();const fileRef=useRef<HTMLInputElement>(null);
- const [step,setStep]=useState(0);const [recipient,setRecipient]=useState('');const [headline,setHeadline]=useState('Out of all the lights in the world…');const [closing,setClosing]=useState('You’ll always be the one that feels like home.');const [message,setMessage]=useState('');const [theme,setTheme]=useState(themes[0].value);const [photo,setPhoto]=useState('');const [error,setError]=useState('');const [busy,setBusy]=useState(false);const [saving,setSaving]=useState(false);const [motion,setMotion]=useState<MotionSettings>(defaultMotion);const [style,setStyle]=useState<PortraitStyle>(defaultPortraitStyle);const [fidelity,setFidelity]=useState<PortraitFidelity>(defaultPortraitFidelity);const [typographyMode,setTypographyMode]=useState<TypographyMode>('message');const [customText,setCustomText]=useState('');const [mobile,setMobile]=useState(false);const [replay,setReplay]=useState(0);const [dragging,setDragging]=useState(false);
- const typographyText=typographyMode==='name'?(recipient||'YOUR LIGHT'):typographyMode==='custom'?customText:message||headline||'SOME LIGHT STAYS';
- const gift=useMemo(()=>({recipient:recipient||'Someone lovely',message,closing,note:headline,theme,photo,motion,style,fidelity,typographyMode,typographyText}),[recipient,message,closing,headline,theme,photo,motion,style,fidelity,typographyMode,typographyText]);
- const ingest=async(file?:File)=>{if(!file)return;if(!file.type.startsWith('image/')){setError('Choose a JPG, PNG or WebP photograph.');return}if(file.size>5*1024*1024){setError('Choose an image under 5 MB.');return}setError('');setPhoto('');setBusy(true);const reader=new FileReader();reader.onerror=()=>{setError('Could not read this photograph. Please choose another.');setBusy(false)};reader.onload=async()=>{try{const image=new Image();image.onload=async()=>{try{const ratio=Math.min(1,1600/Math.max(image.naturalWidth,image.naturalHeight));const canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(image.naturalWidth*ratio));canvas.height=Math.max(1,Math.round(image.naturalHeight*ratio));const ctx=canvas.getContext('2d');if(!ctx)throw new Error('Canvas is unavailable');ctx.drawImage(image,0,0,canvas.width,canvas.height);const {createForegroundPng}=await import('./portraitSegmentation');const cutout=await createForegroundPng(canvas);const encoded=new FileReader();encoded.onerror=()=>{setError('Could not prepare the portrait. Try another image.');setBusy(false)};encoded.onload=()=>{setPhoto(String(encoded.result));setBusy(false);setStep(1)};encoded.readAsDataURL(cutout)}catch{setError('Could not isolate the subject. Try a clear photo with one person.');setBusy(false)}};image.onerror=()=>{setError('Could not open this photograph.');setBusy(false)};image.src=String(reader.result)}catch{setError('Could not prepare this photograph.');setBusy(false)}};reader.readAsDataURL(file)};
- const publish=async()=>{if(!photo){setStep(0);setError('Add a photograph first.');return}setSaving(true);setError('');try{const data:Gift={id:crypto.randomUUID(),slug:slugify(recipient||'portrait'),...gift,createdAt:new Date().toISOString()};await createGift(data);navigate(`/preview?slug=${data.slug}`)}catch(e){setError(e instanceof Error?e.message:'Could not save your gift. Please try again.')}finally{setSaving(false)}};
- const stepNames=['Photograph','Personalize','Animation'];
- return <main className="studio-page creator-page">
-  <header className="studio-top"><Link className="back-link" to="/"><ArrowLeft size={14}/> Back</Link><div className="studio-step">YOUR CREATION <span>01 — 03</span></div><Link to="/dashboard" className="quiet-link">My gifts <ArrowRight size={13}/></Link></header>
-  <div className="creator-wrap"><section className="creator-main"><div className="eyebrow"><Sparkles size={13}/> A LITTLE WORLD, MADE YOURS</div><h1>Make it <em>theirs.</em></h1><p className="studio-intro">A photograph, your words, and a moment of light made just for them.</p>
-   <nav className="creator-steps" aria-label="Creation steps">{stepNames.map((name,index)=><button type="button" className={step===index?'active':step>index?'complete':''} key={name} onClick={()=>index===0||photo?setStep(index):setError('Add a photograph before continuing.')}><span>{step>index?<Check size={12}/>:`0${index+1}`}</span>{name}</button>)}</nav>
-   {step===0&&<section className="creator-panel"><div className="creator-panel-head"><span className="step-kicker">STEP 01</span><h2>Start with a photograph.</h2><p>Choose a clear portrait. We’ll isolate the subject privately in your browser.</p></div>
-    <div className={`upload-zone ${dragging?'dragging':''} ${photo?'has-photo':''}`} onDragOver={e=>{e.preventDefault();setDragging(true)}} onDragLeave={()=>setDragging(false)} onDrop={e=>{e.preventDefault();setDragging(false);void ingest(e.dataTransfer.files[0])}} onClick={()=>!busy&&fileRef.current?.click()} role="button" tabIndex={0} onKeyDown={e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();fileRef.current?.click()}}}>
-     <input ref={fileRef} type="file" accept="image/*" hidden onChange={e=>void ingest(e.target.files?.[0])}/>
-     {busy?<><span className="upload-orb"><Sparkles size={19}/></span><strong>Finding the light in your photo…</strong><span>Background removal is running on this device.</span><i className="upload-progress"><b/></i></>:photo?<><img src={photo} alt="Transparent portrait cutout preview"/><span className="upload-copy"><strong>Subject isolated</strong><small>Transparent cutout ready for the dust portrait</small></span><span className="upload-pick">Replace photo</span></>:<><span className="upload-orb"><ImagePlus size={20}/></span><strong>Drop a photograph here</strong><span>or choose a file · JPG, PNG, WebP · up to 5 MB</span><span className="upload-pick">Choose photograph</span></>}
-    </div>
-    {photo&&<button type="button" className="remove-photo" onClick={()=>{setPhoto('');if(fileRef.current)fileRef.current.value=''}}><X size={13}/> Remove photograph</button>}
-    <div className="creator-tip"><span>GOOD TO KNOW</span><p>One clear subject, facing the camera, gives the most detailed light portrait.</p></div>
-   </section>}
-   {step===1&&<section className="creator-panel"><div className="creator-panel-head"><span className="step-kicker">STEP 02</span><h2>Find the words.</h2><p>Make the reveal feel like it could only come from you.</p></div>
-    <label className="creator-field"><span>WHO IS THIS FOR?</span><input value={recipient} maxLength={32} onChange={e=>setRecipient(e.target.value)} placeholder="Their name" autoComplete="off"/></label>
-    <label className="creator-field"><span>OPENING LINE</span><input value={headline} maxLength={56} onChange={e=>setHeadline(e.target.value)} placeholder="Out of all the lights in the world…"/></label>
-    <label className="creator-field"><span>THE REVEAL</span><textarea value={closing} maxLength={140} onChange={e=>setClosing(e.target.value)} placeholder="You’ll always be the one that feels like home." rows={3}/><small>{closing.length} / 140</small></label>
-    <label className="creator-field"><span>A PERSONAL NOTE <i>OPTIONAL</i></span><textarea value={message} maxLength={180} onChange={e=>setMessage(e.target.value)} placeholder="Add a few words only they will understand…" rows={3}/><small>{message.length} / 180</small></label>
-    <div className="creator-field"><span>CHOOSE A MOOD</span><div className="color-options creator-colors">{themes.map(t=><button type="button" key={t.name} onClick={()=>setTheme(t.value)} className={theme===t.value?'selected':''} aria-label={t.name} title={t.name} style={{'--swatch':t.value} as React.CSSProperties}>{theme===t.value&&<Check size={12}/>}</button>)}</div><small className="theme-name">{themes.find(t=>t.value===theme)?.name}</small></div>
-   </section>}
-   {step===2&&<section className="creator-panel"><div className="creator-panel-head"><span className="step-kicker">STEP 03</span><h2>Choose your universe.</h2><p>Every portrait has its own way of coming alive. Switch styles to preview your photograph in each one.</p></div>
-    <div className="portrait-style-grid" role="radiogroup" aria-label="Portrait style">{portraitStyles.map(item=><button type="button" role="radio" aria-checked={style===item.id} className={`portrait-style-card ${style===item.id?'selected':''}`} key={item.id} onClick={()=>setStyle(item.id)}>
-      <span className={`style-card-thumb style-thumb-${item.id}`}>{photo?<img src={photo} alt=""/>:<ImagePlus size={18}/>}<i>{item.preview}</i></span><span className="style-card-copy"><b>{item.name}{item.id==='pixel'&&<em>FLAGSHIP</em>}</b><small>{item.description}</small></span><span className="style-card-check">{style===item.id?<Check size={12}/>:null}</span>
-    </button>)}</div>
-    {style==='typography'&&<div className="typography-options"><label className="creator-field"><span>WHAT SHOULD FORM THE PORTRAIT?</span><select value={typographyMode} onChange={e=>setTypographyMode(e.target.value as TypographyMode)}><option value="message">Personal message</option><option value="name">Recipient’s name</option><option value="custom">Custom text</option><option value="symbols">Symbols</option></select></label>{typographyMode==='custom'&&<label className="creator-field"><span>YOUR TEXT</span><textarea value={customText} onChange={e=>setCustomText(e.target.value.slice(0,120))} placeholder="A phrase, lyric, or a few words…" rows={2}/></label>}<small className="typography-hint">{typographyMode==='symbols'?'A tonal palette of tiny luminous symbols.':`Repeating “${typographyText.slice(0,36)||'your words'}” across the portrait.`}</small></div>}
-    <fieldset className="fidelity-control"><legend>PORTRAIT FIDELITY</legend><p>Keep their face and the details in the original photo.</p><div className="fidelity-options" role="radiogroup" aria-label="Portrait Fidelity">{fidelityOptions.map(option=><button type="button" role="radio" aria-checked={fidelity===option.id} className={fidelity===option.id?'selected':''} key={option.id} onClick={()=>setFidelity(option.id)}><b>{option.name}</b><small>{option.description}</small></button>)}</div></fieldset>
-    <div className="simple-controls"><label className="motion-control"><span className="motion-label">Detail density<small>Fewer ↔ Finer</small></span><input type="range" min=".65" max="1.5" step=".05" value={motion.intensity} onChange={e=>setMotion(prev=>({...prev,intensity:Number(e.target.value)}))} aria-label="Detail density"/><output>{Math.round(motion.intensity*100)}%</output></label><label className="motion-control"><span className="motion-label">Brightness<small>Soft ↔ Radiant</small></span><input type="range" min=".75" max="1.3" step=".05" value={motion.brightness} onChange={e=>setMotion(prev=>({...prev,brightness:Number(e.target.value)}))} aria-label="Brightness"/><output>{Math.round(motion.brightness*100)}%</output></label></div>
-    <details className="advanced-controls"><summary>Advanced motion settings</summary><div className="motion-controls">{controls.filter(([key])=>key==='size'||key==='speed'||key==='sensitivity').map(([key,label,range,min,max,tick])=><label className="motion-control" key={key}><span className="motion-label">{label}<small>{range}</small></span><input type="range" min={min} max={max} step={tick} value={motion[key]} onChange={e=>setMotion(prev=>({...prev,[key]:Number(e.target.value)}))} aria-label={label}/><output>{Math.round(motion[key]*100)}%</output></label>)}</div></details>
-    <div className="preview-tools"><span>PREVIEW SIZE</span><div><button type="button" className={!mobile?'selected':''} onClick={()=>setMobile(false)}>Desktop</button><button type="button" className={mobile?'selected':''} onClick={()=>setMobile(true)}>Mobile</button></div><button type="button" className="replay-button" onClick={()=>setReplay(n=>n+1)}><RotateCcw size={13}/> Replay</button></div>
-    <div className="creator-tip"><span>YOUR SETTINGS</span><p>You can adjust these again before sharing. The portrait is rebuilt from the actual photo, not a preset image.</p></div>
-   </section>}
-   {error&&<p className="form-error" role="alert">{error}</p>}
-   <div className="creator-navigation">{step>0&&<button type="button" className="button button-outline" onClick={()=>{setError('');setStep(step-1)}}><ArrowLeft size={14}/> Back</button>}{step<2?<button type="button" className="button button-gold" onClick={()=>{setError('');if(step===0&&!photo){setError('Add a photograph to continue.');return}setStep(step+1)}}>Continue <ArrowRight size={15}/></button>:<button type="button" className="button button-gold" disabled={saving||busy||!photo} onClick={()=>void publish()}>{saving?'Creating your little world…':'Create their experience'} <ArrowRight size={15}/></button>}</div>
-   <p className="privacy-note"><span className="privacy-dot"/> Your gift is private. Only people with its link can see it.</p>
-  </section>
-  <aside className="creator-preview-column"><div className="preview-label"><span>LIVE · {portraitStyles.find(item=>item.id===style)?.name.toUpperCase()}</span><span><span className="live-dot"/> UPDATING · {fidelity==='ultra'?'ULTRA DETAIL':fidelity.toUpperCase()}</span></div><div className={`creator-preview-shell ${mobile?'mobile':''}`} style={{'--accent':theme} as React.CSSProperties}><div className="creator-preview-inner"><div className="preview-topline"><span>SOLENNE</span><span>A LITTLE WORLD FOR {gift.recipient.toUpperCase()}</span></div>{photo?<DustPortrait imageUrl={photo} compact settings={motion} style={style} fidelity={fidelity} typographyMode={typographyMode} typographyText={typographyText} accent={theme} replayKey={replay} className="creator-live-portrait"/>:<div className="portrait-prompt"><ImagePlus size={22}/><span>YOUR PHOTOGRAPH<br/>WILL GATHER HERE</span></div>}<div className="creator-preview-caption"><span>{gift.note||'Out of all the lights in the world…'}</span><p>{gift.closing||'You’ll always be the one that feels like home.'}</p>{gift.message&&<small>{gift.message}</small>}</div><div className="preview-footer"><span>YOUR IMAGE, IN LIGHT</span><span>✳</span></div></div></div><div className="preview-caption"><span><span className="live-dot"/> LIVE PREVIEW</span><span>Updates as you create</span></div>
-   <div className="creator-preview-note"><span>01</span><p>Your person will first see a field of light, then their portrait gathers into view.</p></div>
-  </aside></div>
- </main>
+function cropSignature(rawPhoto: string, crop: CropState) {
+  return `${rawPhoto.slice(0, 64)}:${rawPhoto.length}:${crop.x.toFixed(4)}:${crop.y.toFixed(4)}:${crop.zoom.toFixed(3)}`;
+}
+
+export default function Creator() {
+  const fileRef = useRef<HTMLInputElement>(null);
+  const previewRef = useRef<HTMLElement>(null);
+
+  const [step, setStep] = useState(0);
+  const [rawPhoto, setRawPhoto] = useState('');
+  const [crop, setCrop] = useState<CropState>(defaultCrop);
+  const [cutoutPhoto, setCutoutPhoto] = useState('');
+  const [cutoutSig, setCutoutSig] = useState('');
+
+  const [recipient, setRecipient] = useState('');
+  const [message, setMessage] = useState('');
+  const [sender, setSender] = useState('');
+
+  const [busy, setBusy] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [draggingFile, setDraggingFile] = useState(false);
+
+  const [mobilePreview, setMobilePreview] = useState(false);
+  const [replay, setReplay] = useState(0);
+  const [bloomActive, setBloomActive] = useState(false);
+
+  const [createdSlug, setCreatedSlug] = useState('');
+  const [copied, setCopied] = useState(false);
+
+  const currentSig = useMemo(() => (rawPhoto ? cropSignature(rawPhoto, crop) : ''), [rawPhoto, crop]);
+  const hasFreshCutout = Boolean(cutoutPhoto && cutoutSig === currentSig);
+  const shareUrl = createdSlug ? `${window.location.origin}/e/${createdSlug}` : '';
+
+  const ingestFile = (file?: File) => {
+    if (!file) return;
+    const looksLikeImage = file.type.startsWith('image/') || /\.(jpe?g|png|webp|gif|avif|bmp)$/i.test(file.name);
+    if (!looksLikeImage) {
+      setError('Please choose a JPG, PNG, or WebP photograph.');
+      return;
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      setError('Please choose an image under 15 MB.');
+      return;
+    }
+    setError('');
+    setCreatedSlug('');
+    const reader = new FileReader();
+    reader.onerror = () => setError('Could not read this photograph. Please choose another.');
+    reader.onload = () => {
+      setRawPhoto(String(reader.result));
+      setCrop(defaultCrop);
+      setCutoutPhoto('');
+      setCutoutSig('');
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const prepareCutout = async (): Promise<string | undefined> => {
+    if (!rawPhoto) {
+      setError('Upload a photograph to continue.');
+      return undefined;
+    }
+    if (cutoutPhoto && cutoutSig === currentSig) {
+      return cutoutPhoto;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const croppedCanvas = await exportCroppedCanvas(rawPhoto, crop, 1280);
+      const { createForegroundPng } = await import('./portraitSegmentation');
+      const cutoutBlob = await createForegroundPng(croppedCanvas);
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(new Error('Could not prepare the portrait image.'));
+        reader.readAsDataURL(cutoutBlob);
+      });
+      setCutoutPhoto(dataUrl);
+      setCutoutSig(currentSig);
+      return dataUrl;
+    } catch (e) {
+      setError(
+        e instanceof Error && /foreground|subject/i.test(e.message)
+          ? 'Could not isolate the subject. Try a clear photo with one person.'
+          : 'Could not prepare the photograph. Check your connection and try again.',
+      );
+      return undefined;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleContinueFromPhoto = async () => {
+    const ready = await prepareCutout();
+    if (ready) setStep(1);
+  };
+
+  const handleGeneratePreview = () => {
+    setError('');
+    if (!recipient.trim()) {
+      setError("Enter the recipient's name to personalize their gift.");
+      return;
+    }
+    if (!message.trim()) {
+      setError('Write a heartfelt message to accompany their portrait.');
+      return;
+    }
+    setBloomActive(false);
+    setReplay(n => n + 1);
+    setStep(2);
+    if (window.innerWidth <= 680) {
+      window.setTimeout(() => {
+        previewRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 120);
+    }
+  };
+
+  const handleCreateAndShare = async () => {
+    const readyPhoto = await prepareCutout();
+    if (!readyPhoto) {
+      setStep(0);
+      return;
+    }
+    if (!recipient.trim() || !message.trim()) {
+      setStep(1);
+      setError('Please complete the recipient name and message.');
+      return;
+    }
+
+    setSaving(true);
+    setError('');
+    try {
+      const slug = slugify(recipient);
+      const gift: Gift = {
+        id: crypto.randomUUID(),
+        slug,
+        recipient: recipient.trim(),
+        message: message.trim(),
+        sender: sender.trim() || undefined,
+        photo: readyPhoto,
+        createdAt: new Date().toISOString(),
+      };
+      await createGift(gift);
+      setCreatedSlug(slug);
+      setStep(3);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not save your gift. Please try again.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleReplay = () => {
+    setBloomActive(false);
+    setReplay(n => n + 1);
+  };
+
+  const handlePortraitStart = useCallback(() => {
+    setBloomActive(true);
+  }, []);
+
+  const copyShareLink = async () => {
+    if (!shareUrl) return;
+    const ok = await copyToClipboard(shareUrl);
+    if (ok) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2200);
+    } else {
+      setError('Could not copy automatically. Please copy the link directly.');
+    }
+  };
+
+  const shareMoment = async () => {
+    if (!shareUrl) return;
+    if (navigator.share) {
+      try {
+        await navigator.share({
+          title: `A portrait made for ${recipient.trim() || 'you'} — Solenne`,
+          text: `I made a little portrait experience for you.`,
+          url: shareUrl,
+        });
+        return;
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') return;
+      }
+    }
+    await copyShareLink();
+  };
+
+  const whatsappHref = shareUrl
+    ? `https://wa.me/?text=${encodeURIComponent(
+        `I made a little animated portrait just for you, ${recipient.trim() || 'love'} ✨\n${shareUrl}`,
+      )}`
+    : '#';
+
+  const resetCreator = () => {
+    setStep(0);
+    setRawPhoto('');
+    setCrop(defaultCrop);
+    setCutoutPhoto('');
+    setCutoutSig('');
+    setRecipient('');
+    setMessage('');
+    setSender('');
+    setCreatedSlug('');
+    setError('');
+    setBloomActive(false);
+    if (fileRef.current) fileRef.current.value = '';
+  };
+
+  const canJumpToStep = (target: number) => {
+    if (target === 0) return true;
+    if (target === 1) return hasFreshCutout;
+    if (target === 2) return Boolean(hasFreshCutout && recipient.trim() && message.trim());
+    if (target === 3) return Boolean(createdSlug);
+    return false;
+  };
+
+  return (
+    <main className="studio-page creator-page">
+      <header className="studio-top">
+        <Link className="back-link" to="/">
+          <ArrowLeft size={14} /> Back
+        </Link>
+        <div className="studio-step">
+          YOUR CREATION <span>0{step + 1} — 04</span>
+        </div>
+        <Link to="/dashboard" className="quiet-link">
+          My gifts <ArrowRight size={13} />
+        </Link>
+      </header>
+
+      <div className={`creator-wrap ${step >= 2 ? 'creator-wrap-stage' : ''}`}>
+        <section className="creator-main">
+          <div className="eyebrow">
+            <Sparkles size={13} /> A GIFT MADE IN LIGHT
+          </div>
+          <h1>
+            {step === 3 ? (
+              <>
+                Ready to <em>share.</em>
+              </>
+            ) : (
+              <>
+                Make it <em>theirs.</em>
+              </>
+            )}
+          </h1>
+          <p className="studio-intro">
+            {step === 3
+              ? 'Send this private link to open their portrait and blooming flowers.'
+              : 'Upload a photograph, write a heartfelt note, and send a moment made just for them.'}
+          </p>
+
+          <nav className="creator-steps creator-steps-4" aria-label="Creation steps">
+            {STEP_NAMES.map((name, index) => (
+              <button
+                type="button"
+                key={name}
+                className={step === index ? 'active' : step > index ? 'complete' : ''}
+                onClick={() => {
+                  if (canJumpToStep(index)) {
+                    setError('');
+                    if (index === 2) {
+                      setBloomActive(false);
+                      setReplay(n => n + 1);
+                    }
+                    setStep(index);
+                  }
+                }}
+              >
+                <span>{step > index ? <Check size={12} /> : `0${index + 1}`}</span>
+                {name}
+              </button>
+            ))}
+          </nav>
+
+          {/* STEP 1 — UPLOAD PHOTOGRAPH & CROP */}
+          {step === 0 && (
+            <section className="creator-panel">
+              <div className="creator-panel-head">
+                <span className="step-kicker">STEP 01</span>
+                <h2>Upload a photograph.</h2>
+                <p>Choose a portrait of someone you love. Drag to reposition or zoom if needed.</p>
+              </div>
+
+              <input
+                ref={fileRef}
+                type="file"
+                accept="image/*"
+                hidden
+                onChange={e => {
+                  ingestFile(e.target.files?.[0]);
+                  e.currentTarget.value = '';
+                }}
+              />
+
+              {!rawPhoto ? (
+                <div
+                  className={`upload-zone ${draggingFile ? 'dragging' : ''}`}
+                  onDragOver={e => {
+                    e.preventDefault();
+                    setDraggingFile(true);
+                  }}
+                  onDragLeave={() => setDraggingFile(false)}
+                  onDrop={e => {
+                    e.preventDefault();
+                    setDraggingFile(false);
+                    ingestFile(e.dataTransfer.files[0]);
+                  }}
+                  onClick={() => !busy && fileRef.current?.click()}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      fileRef.current?.click();
+                    }
+                  }}
+                >
+                  <span className="upload-orb">
+                    <ImagePlus size={20} />
+                  </span>
+                  <strong>Drop a photograph here</strong>
+                  <span>or tap to choose · JPG, PNG, WebP</span>
+                  <span className="upload-pick">Choose photograph</span>
+                </div>
+              ) : (
+                <PhotoCropper
+                  imageUrl={rawPhoto}
+                  crop={crop}
+                  onChange={next => {
+                    setCrop(next);
+                    setCreatedSlug('');
+                  }}
+                  onReplace={() => fileRef.current?.click()}
+                  onError={() => {
+                    setRawPhoto('');
+                    setError('Could not open this image format. Please choose a JPG, PNG, or WebP photograph.');
+                  }}
+                />
+              )}
+
+              {busy && (
+                <div className="upload-busy-bar" role="status">
+                  <span>Isolating the subject for their portrait…</span>
+                  <i className="upload-progress">
+                    <b />
+                  </i>
+                </div>
+              )}
+
+              <div className="creator-tip">
+                <span>GOOD TO KNOW</span>
+                <p>One clear face and shoulders in soft light creates the sharpest portrait.</p>
+              </div>
+            </section>
+          )}
+
+          {/* STEP 2 — PERSONALIZE */}
+          {step === 1 && (
+            <section className="creator-panel">
+              <div className="creator-panel-head">
+                <span className="step-kicker">STEP 02</span>
+                <h2>Personalize their gift.</h2>
+                <p>Your words appear above the portrait as it forms and flowers bloom around them.</p>
+              </div>
+
+              <label className="creator-field">
+                <span>RECIPIENT’S NAME</span>
+                <input
+                  value={recipient}
+                  maxLength={40}
+                  onChange={e => {
+                    setRecipient(e.target.value);
+                    setCreatedSlug('');
+                  }}
+                  placeholder="Their name"
+                  autoComplete="off"
+                />
+              </label>
+
+              <div className="curated-notes">
+                <div className="curated-notes-head">
+                  <span>CURATED NOTES · TAP TO USE OR EDIT</span>
+                  {message.trim() && (
+                    <button
+                      type="button"
+                      className="cropper-text-btn"
+                      onClick={() => {
+                        setMessage('');
+                        setCreatedSlug('');
+                      }}
+                    >
+                      Write my own
+                    </button>
+                  )}
+                </div>
+                <div className="curated-notes-grid" role="listbox" aria-label="Curated heartfelt messages">
+                  {CURATED_MESSAGES.map(preset => {
+                    const selected = message.trim() === preset;
+                    return (
+                      <button
+                        type="button"
+                        key={preset}
+                        role="option"
+                        aria-selected={selected}
+                        className={`note-card ${selected ? 'selected' : ''}`}
+                        onClick={() => {
+                          setMessage(preset);
+                          setCreatedSlug('');
+                          setError('');
+                        }}
+                      >
+                        “{preset}”
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <label className="creator-field">
+                <span>HEARTFELT MESSAGE</span>
+                <textarea
+                  value={message}
+                  maxLength={240}
+                  onChange={e => {
+                    setMessage(e.target.value);
+                    setCreatedSlug('');
+                  }}
+                  placeholder="Write your own words, or tap a curated note above to customize…"
+                  rows={4}
+                />
+                <small>{message.length} / 240</small>
+              </label>
+
+              <label className="creator-field">
+                <span>
+                  YOUR NAME <i>OPTIONAL</i>
+                </span>
+                <input
+                  value={sender}
+                  maxLength={40}
+                  onChange={e => {
+                    setSender(e.target.value);
+                    setCreatedSlug('');
+                  }}
+                  placeholder="From… (optional)"
+                  autoComplete="off"
+                />
+              </label>
+            </section>
+          )}
+
+          {/* STEP 3 — GENERATE & PREVIEW */}
+          {step === 2 && (
+            <section className="creator-panel">
+              <div className="creator-panel-head">
+                <span className="step-kicker">STEP 03</span>
+                <h2>Preview the experience.</h2>
+                <p>Watch their portrait assemble from points of light as flowers bloom on both sides.</p>
+              </div>
+
+              <div className="preview-tools">
+                <span>VIEW</span>
+                <div>
+                  <button type="button" className={!mobilePreview ? 'selected' : ''} onClick={() => setMobilePreview(false)}>
+                    <Monitor size={12} /> Desktop
+                  </button>
+                  <button type="button" className={mobilePreview ? 'selected' : ''} onClick={() => setMobilePreview(true)}>
+                    <Smartphone size={12} /> Mobile
+                  </button>
+                </div>
+                <button type="button" className="replay-button" onClick={handleReplay}>
+                  <RotateCcw size={13} /> Replay
+                </button>
+              </div>
+
+              <div className="creator-tip">
+                <span>READY TO SEND</span>
+                <p>When it feels just right, create a permanent private link to share with {recipient.trim() || 'them'}.</p>
+              </div>
+            </section>
+          )}
+
+          {/* STEP 4 — CREATE & SHARE */}
+          {step === 3 && (
+            <section className="creator-panel share-panel">
+              <div className="creator-panel-head">
+                <span className="step-kicker">STEP 04</span>
+                <h2>Your gift for {recipient.trim() || 'them'} is ready.</h2>
+                <p>Anyone with this private link can open the gift immediately — no sign-up required.</p>
+              </div>
+
+              <div className="share-url-box">
+                <span className="share-url-label">PERMANENT SHAREABLE LINK</span>
+                <div className="share-url-row">
+                  <input type="text" readOnly value={shareUrl} aria-label="Shareable gift URL" onFocus={e => e.currentTarget.select()} />
+                  <button type="button" className="copy-pill" onClick={() => void copyShareLink()}>
+                    {copied ? <Check size={14} /> : <Copy size={14} />}
+                    <span>{copied ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="share-cta-stack">
+                <button type="button" className="button button-gold" onClick={() => void shareMoment()}>
+                  {copied ? <Check size={15} /> : <Share2 size={15} />}
+                  <span>{copied ? 'Link copied to clipboard' : 'Share this moment'}</span>
+                </button>
+
+                <a className="button button-whatsapp" href={whatsappHref} target="_blank" rel="noreferrer">
+                  <span>Send on WhatsApp</span>
+                  <ArrowRight size={15} />
+                </a>
+
+                <div className="share-secondary-links">
+                  <Link className="text-link" to={`/e/${createdSlug}`}>
+                    Open gift experience <ExternalLink size={13} />
+                  </Link>
+                  <button type="button" className="cropper-text-btn" onClick={resetCreator}>
+                    Create another gift
+                  </button>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {error && (
+            <p className="form-error" role="alert">
+              {error}
+            </p>
+          )}
+
+          {step < 3 && (
+            <div className="creator-navigation">
+              {step > 0 ? (
+                <button
+                  type="button"
+                  className="button button-outline"
+                  onClick={() => {
+                    setError('');
+                    setStep(step - 1);
+                  }}
+                >
+                  <ArrowLeft size={14} /> Back
+                </button>
+              ) : (
+                <span />
+              )}
+
+              {step === 0 && (
+                <button
+                  type="button"
+                  className="button button-gold"
+                  disabled={busy || !rawPhoto}
+                  onClick={() => void handleContinueFromPhoto()}
+                >
+                  {busy ? 'Preparing portrait…' : 'Continue'} <ArrowRight size={15} />
+                </button>
+              )}
+
+              {step === 1 && (
+                <button type="button" className="button button-gold" onClick={handleGeneratePreview}>
+                  Generate experience <ArrowRight size={15} />
+                </button>
+              )}
+
+              {step === 2 && (
+                <button
+                  type="button"
+                  className="button button-gold"
+                  disabled={saving || busy || !cutoutPhoto}
+                  onClick={() => void handleCreateAndShare()}
+                >
+                  {saving ? 'Creating private link…' : 'Create & get share link'} <ArrowRight size={15} />
+                </button>
+              )}
+            </div>
+          )}
+
+          <p className="privacy-note">
+            <span className="privacy-dot" /> Private by default. Only people with this link can open the experience.
+          </p>
+        </section>
+
+        {/* RIGHT COLUMN — LIVE STAGE / PREVIEW */}
+        <aside ref={previewRef} className="creator-preview-column">
+          <div className="preview-label">
+            <span>{step >= 2 ? 'CINEMATIC EXPERIENCE PREVIEW' : 'GIFT PREVIEW'}</span>
+            <span>
+              <span className="live-dot" /> {step >= 2 ? 'LIVE ANIMATION' : 'DRAFT'}
+            </span>
+          </div>
+
+          <div className={`creator-preview-shell ${mobilePreview ? 'mobile' : ''}`}>
+            <div className="creator-preview-inner">
+              {step >= 2 && cutoutPhoto ? (
+                <>
+                  <BloomingFlowers active={bloomActive} replayKey={replay} compact className="preview-flowers" />
+                  <DustPortrait
+                    imageUrl={cutoutPhoto}
+                    compact
+                    replayKey={replay}
+                    onStart={handlePortraitStart}
+                    className="creator-live-portrait"
+                  />
+                </>
+              ) : rawPhoto ? (
+                <div className="draft-photo-stage">
+                  <img
+                    src={hasFreshCutout ? cutoutPhoto : rawPhoto}
+                    alt="Draft portrait preview"
+                    className={hasFreshCutout ? 'draft-cutout-img' : 'draft-raw-img'}
+                  />
+                </div>
+              ) : (
+                <div className="portrait-prompt">
+                  <ImagePlus size={22} />
+                  <span>
+                    YOUR PHOTOGRAPH
+                    <br />
+                    WILL GATHER HERE
+                  </span>
+                </div>
+              )}
+
+              <div className="creator-preview-caption">
+                <span>MADE FOR {(recipient.trim() || 'SOMEONE SPECIAL').toUpperCase()}</span>
+                <p>{message.trim() || 'Your heartfelt message will appear here above their portrait.'}</p>
+              </div>
+
+              <div className="preview-footer">
+                <span>WITH LOVE, ALWAYS{sender.trim() ? ` · ${sender.trim().toUpperCase()}` : ''}</span>
+                <span>✳</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="creator-preview-note">
+            <span>{step >= 2 ? '✳' : '01'}</span>
+            <p>
+              {step >= 2
+                ? 'As the portrait gathers from light, flowers grow from buds and bloom petal by petal on both sides.'
+                : 'Your recipient opens straight into the experience with no account or app required.'}
+            </p>
+          </div>
+        </aside>
+      </div>
+    </main>
+  );
 }
