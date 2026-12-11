@@ -82,4 +82,9 @@ test('edge functions avoid cross-boundary imports and implement explicit CORS pr
   assert.match(uploadFn, /ALLOWED_METHODS\s*=\s*'POST, OPTIONS'/);
   assert.match(uploadFn, /corsPreflightResponse\(req,\s*ALLOWED_METHODS\)/);
   assert.match(uploadFn, /jsonResponse\(req,\s*status,\s*body,\s*ALLOWED_METHODS\)/);
+
+  const manageFn = readRel('supabase/functions/manage-gift/index.ts');
+  assert.match(manageFn, /ALLOWED_METHODS\s*=\s*'POST, OPTIONS'/);
+  assert.match(manageFn, /corsPreflightResponse\(req,\s*ALLOWED_METHODS\)/);
+  assert.match(manageFn, /jsonResponse\(req,\s*status,\s*body,\s*ALLOWED_METHODS\)/);
 });

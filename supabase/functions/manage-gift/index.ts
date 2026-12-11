@@ -1,18 +1,24 @@
-import { corsHeaders, jsonResponse, requireAuthenticatedCreator } from '../_shared/supabase.ts';
+import { corsPreflightResponse, jsonResponse, requireAuthenticatedCreator } from '../_shared/supabase.ts';
 import { UUID_ANY_RE } from '../_shared/rewardSecurity.ts';
+
+const ALLOWED_METHODS = 'POST, OPTIONS';
+
+function respond(req: Request, status: number, body: Record<string, unknown>) {
+  return jsonResponse(req, status, body, ALLOWED_METHODS);
+}
 
 Deno.serve(async req => {
   if (req.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: corsHeaders(req) });
+    return corsPreflightResponse(req, ALLOWED_METHODS);
   }
   if (req.method !== 'POST') {
-    return jsonResponse(req, 405, { error: 'Method not allowed.' });
+    return respond(req, 405, { error: 'Method not allowed.' });
   }
 
   try {
     const auth = await requireAuthenticatedCreator(req);
     if ('error' in auth) {
-      return jsonResponse(req, auth.status, { error: auth.error });
+      return respond(req, auth.status, { error: auth.error });
     }
     const { user, admin } = auth;
 
@@ -24,7 +30,7 @@ Deno.serve(async req => {
     const action = body?.action;
     const experienceId = body?.experienceId || '';
     if ((action !== 'revoke' && action !== 'delete') || !UUID_ANY_RE.test(experienceId)) {
-      return jsonResponse(req, 400, { error: 'Invalid gift management request.' });
+      return respond(req, 400, { error: 'Invalid gift management request.' });
     }
 
     const { data: row, error: fetchErr } = await admin
@@ -34,15 +40,15 @@ Deno.serve(async req => {
       .maybeSingle();
 
     if (fetchErr || !row) {
-      return jsonResponse(req, 404, { error: 'Gift not found.' });
+      return respond(req, 404, { error: 'Gift not found.' });
     }
     if (row.creator_id !== user.id) {
-      return jsonResponse(req, 403, { error: 'You do not have permission to modify this gift.' });
+      return respond(req, 403, { error: 'You do not have permission to modify this gift.' });
     }
 
     if (action === 'revoke') {
       if (row.status !== 'published') {
-        return jsonResponse(req, 409, { error: 'Only published gifts can be revoked.' });
+        return respond(req, 409, { error: 'Only published gifts can be revoked.' });
       }
       const { error: revErr } = await admin
         .from('experiences')
@@ -55,9 +61,9 @@ Deno.serve(async req => {
         .eq('creator_id', user.id);
 
       if (revErr) {
-        return jsonResponse(req, 500, { error: 'Could not revoke this gift.' });
+        return respond(req, 500, { error: 'Could not revoke this gift.' });
       }
-      return jsonResponse(req, 200, { ok: true, status: 'revoked' });
+      return respond(req, 200, { ok: true, status: 'revoked' });
     }
 
     // action === 'delete': purge private storage object and delete experience row
@@ -71,11 +77,11 @@ Deno.serve(async req => {
       .eq('creator_id', user.id);
 
     if (delErr) {
-      return jsonResponse(req, 500, { error: 'Could not delete this gift.' });
+      return respond(req, 500, { error: 'Could not delete this gift.' });
     }
 
-    return jsonResponse(req, 200, { ok: true, deleted: true });
+    return respond(req, 200, { ok: true, deleted: true });
   } catch {
-    return jsonResponse(req, 500, { error: 'Gift management request failed.' });
+    return respond(req, 500, { error: 'Gift management request failed.' });
   }
 });
