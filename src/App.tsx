@@ -2,9 +2,9 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { Link, Route, Routes, useParams } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { ArrowDown, ArrowLeft, ArrowRight, Check, Copy, ExternalLink, ImagePlus, Share2 } from 'lucide-react';
-import { copyToClipboard, findGift, listGifts, readGifts, type Gift } from './data';
+import { copyToClipboard, findGift, listGifts, type Gift } from './data';
 import BloomingFlowers from './BloomingFlowers';
-import heroPortraitSrc from './assets/hero-portrait.jpg';
+import AbstractHeroVisual from './AbstractHeroVisual';
 
 const Creator = lazy(() => import('./Creator'));
 const DustPortrait = lazy(() => import('./DustPortrait'));
@@ -46,10 +46,6 @@ function Footer() {
 }
 
 function Landing() {
-  const [heroSample] = useState(() => readGifts().find(g => g.photo)?.photo || heroPortraitSrc);
-  const [heroStarted, setHeroStarted] = useState(false);
-  const handleHeroStart = useCallback(() => setHeroStarted(true), []);
-
   return (
     <main>
       <section className="hero">
@@ -80,33 +76,21 @@ function Landing() {
           </div>
         </div>
 
-        <div className="hero-art" aria-label="Live preview of a Solenne animated ASCII portrait with blooming flowers">
+        <div className="hero-art" aria-label="Abstract golden light and blooming floral animation">
           <div className="orbit orbit-one" />
           <div className="orbit orbit-two" />
           <div className="art-caption">
-            <span>01 / LIVING PORTRAIT</span>
+            <span>01 / LIGHT &amp; BLOOM</span>
             <span>
-              <i className="live-dot" /> LIVE PREVIEW
+              <i className="live-dot" /> PRIVATE GIFTING
             </span>
           </div>
-          <BloomingFlowers
-            active={heroStarted}
-            compact
-            interactive
-            staggerOffset={0.4}
-            className="hero-flowers"
-          />
-          <DustPortrait
-            imageUrl={heroSample}
-            compact
-            interactive
-            onStart={handleHeroStart}
-            className="hero-portrait"
-          />
+          <BloomingFlowers active compact interactive staggerOffset={0.15} className="hero-flowers" />
+          <AbstractHeroVisual className="hero-abstract-light" />
           <div className="art-glow" />
           <div className="art-label">
             <span className="label-spark">✳</span>
-            <span>a moment, made yours</span>
+            <span>made for someone special</span>
           </div>
         </div>
         <span className="hero-index">01 — 03</span>
@@ -139,7 +123,14 @@ function Landing() {
         <Link to="/create" className="template-card">
           <div className="template-picture">
             <BloomingFlowers active compact reduced className="template-flowers" />
-            <DustPortrait imageUrl={heroSample} reduced compact className="template-portrait" />
+            <div className="portrait-prompt template-prompt">
+              <span className="template-spark">✳</span>
+              <span>
+                YOUR PHOTOGRAPH,
+                <br />
+                REIMAGINED IN LIGHT
+              </span>
+            </div>
             <div className="template-circle" />
           </div>
           <div className="template-info">

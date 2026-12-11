@@ -188,9 +188,12 @@ function fromRow(r: any): Gift {
   };
 }
 
+const UUID_SLUG_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 export async function findGift(slug: string) {
   if (!slug) return undefined;
   if (!supabase) return getGift(slug);
+  if (!UUID_SLUG_RE.test(slug)) return undefined;
   const { data, error } = await supabase.rpc('get_public_experience', { p_slug: slug });
   if (error) throw error;
   const row = Array.isArray(data) ? data[0] : data;
