@@ -1,27 +1,53 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.100.0';
 
-export function corsHeaders(req: Request): Record<string, string> {
-  const allowedOrigin = Deno.env.get('ALLOWED_ORIGIN')?.trim();
-  const reqOrigin = req.headers.get('origin') || '';
-  const origin = allowedOrigin
-    ? reqOrigin === allowedOrigin
-      ? allowedOrigin
-      : allowedOrigin
-    : reqOrigin || '*';
+const PRODUCTION_ORIGIN = 'https://sollene-giftyourlovedones.vercel.app';
+const LOCAL_DEV_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173'];
 
+function resolveAllowedOrigin(req: Request): string {
+  const configuredRaw = Deno.env.get('ALLOWED_ORIGIN')?.trim() || '';
+  const configuredOrigins = configuredRaw
+    .split(',')
+    .map(origin => origin.trim())
+    .filter(Boolean);
+  const allowlist = Array.from(
+    new Set([PRODUCTION_ORIGIN, ...configuredOrigins, ...LOCAL_DEV_ORIGINS]),
+  );
+
+  const reqOrigin = req.headers.get('origin')?.trim() || '';
+  if (reqOrigin && allowlist.includes(reqOrigin)) {
+    return reqOrigin;
+  }
+  return configuredOrigins[0] || PRODUCTION_ORIGIN;
+}
+
+export function corsHeaders(req: Request, allowedMethods = 'GET, POST, OPTIONS'): Record<string, string> {
   return {
-    'Access-Control-Allow-Origin': origin,
-    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Origin': resolveAllowedOrigin(req),
+    'Access-Control-Allow-Headers': 'authorization, apikey, content-type, x-client-info',
+    'Access-Control-Allow-Methods': allowedMethods,
+    'Access-Control-Max-Age': '86400',
+    Vary: 'Origin',
     'Cache-Control': 'no-store',
   };
 }
 
-export function jsonResponse(req: Request, status: number, body: Record<string, unknown>) {
+export function corsPreflightResponse(req: Request, allowedMethods = 'POST, OPTIONS'): Response {
+  return new Response('ok', {
+    status: 200,
+    headers: corsHeaders(req, allowedMethods),
+  });
+}
+
+export function jsonResponse(
+  req: Request,
+  status: number,
+  body: Record<string, unknown>,
+  allowedMethods = 'GET, POST, OPTIONS',
+) {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
-      ...corsHeaders(req),
+      ...corsHeaders(req, allowedMethods),
       'Content-Type': 'application/json; charset=utf-8',
     },
   });

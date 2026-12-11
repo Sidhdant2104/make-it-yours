@@ -67,3 +67,19 @@ test('vercel.json includes restrictive CSP, HSTS, X-Frame-Options, and security 
   assert.equal(headerMap.get('x-content-type-options'), 'nosniff');
   assert.equal(headerMap.get('x-frame-options'), 'DENY');
 });
+
+test('edge functions avoid cross-boundary imports and implement explicit CORS preflight headers', () => {
+  const sharedUpload = readRel('supabase/functions/_shared/uploadValidation.ts');
+  assert.equal(/\.\.\/\.\.\/\.\.\//.test(sharedUpload), false);
+
+  const sharedSupabase = readRel('supabase/functions/_shared/supabase.ts');
+  assert.match(sharedSupabase, /https:\/\/sollene-giftyourlovedones\.vercel\.app/);
+  assert.match(sharedSupabase, /authorization, apikey, content-type, x-client-info/);
+  assert.match(sharedSupabase, /Vary:\s*'Origin'/);
+  assert.match(sharedSupabase, /status:\s*200/);
+
+  const uploadFn = readRel('supabase/functions/upload-experience-photo/index.ts');
+  assert.match(uploadFn, /ALLOWED_METHODS\s*=\s*'POST, OPTIONS'/);
+  assert.match(uploadFn, /corsPreflightResponse\(req,\s*ALLOWED_METHODS\)/);
+  assert.match(uploadFn, /jsonResponse\(req,\s*status,\s*body,\s*ALLOWED_METHODS\)/);
+});
